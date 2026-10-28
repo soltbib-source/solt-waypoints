@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>SOLT Waypoints</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <div id="app">
+    <!-- Карта -->
+    <div id="map"></div>
+
+    <!-- Боковая панель -->
+    <aside id="panel">
+      <header class="top">
+        <div class="brand">SOLT <b>Waypoints</b></div>
+        <button id="btn-help" class="btn small">Как загрузить в DJI Fly</button>
+      </header>
+
+      <!-- Миссия -->
+      <section>
+        <h2>Миссия</h2>
+        <div class="row">
+          <select id="mission-select"></select>
+          <button id="btn-new" class="btn small" title="Новая миссия">+ Новая</button>
+          <button id="btn-delete-mission" class="btn small danger" title="Удалить миссию">✕</button>
+        </div>
+        <div class="grid">
+          <label class="field">Название
+            <input id="mission-name" type="text">
+          </label>
+          <label class="field">Проект
+            <input id="mission-project" type="text" list="project-list" placeholder="например BV Bolsinger">
+            <datalist id="project-list"></datalist>
+          </label>
+        </div>
+        <label class="field" style="margin-top:8px">Система координат (ввод, импорт, экспорт CSV)
+          <select id="mission-crs"></select>
+        </label>
+      </section>
+
+      <!-- Итоги -->
+      <section>
+        <div id="stats" class="stats"></div>
+        <div id="warnings"></div>
+      </section>
+
+      <!-- Значения по умолчанию -->
+      <section>
+        <details id="defaults-box">
+          <summary><h2>Параметры по умолчанию</h2></summary>
+          <div class="grid">
+            <label class="field">Высота, м <input id="def-height" type="number" step="1" inputmode="decimal"></label>
+            <label class="field">Скорость, м/с <input id="def-speed" type="number" step="0.5" inputmode="decimal"></label>
+            <label class="field">Наклон камеры, ° <input id="def-gimbal" type="number" step="1" inputmode="numeric"></label>
+            <label class="field">Направление
+              <select id="def-headingMode">
+                <option value="auto">по маршруту</option>
+                <option value="fixed">задать угол</option>
+              </select>
+            </label>
+            <label class="field">Угол (0 = север), ° <input id="def-heading" type="number" step="1" inputmode="numeric"></label>
+            <label class="field">Действие
+              <select id="def-action">
+                <option value="none">нет</option>
+                <option value="photo">фото</option>
+                <option value="hover">зависание</option>
+                <option value="hover_photo">зависание + фото</option>
+              </select>
+            </label>
+            <label class="field">Зависание, с <input id="def-hoverTime" type="number" step="1" inputmode="numeric"></label>
+            <label class="field">Траектория
+              <select id="def-pathMode">
+                <option value="straight">прямые линии, остановка в точках</option>
+                <option value="smooth">плавная кривая</option>
+              </select>
+            </label>
+            <label class="field">После миссии
+              <select id="def-finishAction">
+                <option value="goHome">вернуться домой</option>
+                <option value="autoLand">сесть на месте</option>
+                <option value="noAction">зависнуть</option>
+              </select>
+            </label>
+            <label class="field">Потеря связи
+              <select id="def-rcLostAction">
+                <option value="goBack">вернуться домой</option>
+                <option value="hover">зависнуть</option>
+                <option value="landing">сесть</option>
+              </select>
+            </label>
+          </div>
+          <p class="hint">Высота — относительно точки взлёта. Наклон камеры: −90° = вниз, 0° = вперёд.</p>
+        </details>
+      </section>
+
+      <!-- Фотограмметрия -->
+      <section>
+        <details id="survey-box">
+          <summary><h2>Фотограмметрия (съёмка площади)</h2></summary>
+          <div class="row">
+            <button id="btn-draw" class="btn">Рисовать участок</button>
+            <button id="btn-undo-vertex" class="btn small">↶ Вершина</button>
+            <button id="btn-clear-poly" class="btn small danger">Очистить</button>
+          </div>
+          <p class="hint" id="draw-hint">Включите «Рисовать участок» и кликайте по карте — это вершины. Вершины можно перетаскивать.</p>
+          <div class="grid">
+            <label class="field">Высота полёта, м <input id="sv-height" type="number" step="1" inputmode="decimal"></label>
+            <label class="field">или GSD, см/пикс <input id="sv-gsd" type="number" step="0.01" inputmode="decimal"></label>
+            <label class="field">Продольное перекрытие, % <input id="sv-overlapFront" type="number" step="5" inputmode="numeric"></label>
+            <label class="field">Поперечное перекрытие, % <input id="sv-overlapSide" type="number" step="5" inputmode="numeric"></label>
+            <label class="field">Направление галсов, ° <input id="sv-angle" type="number" step="1" inputmode="numeric"></label>
+            <label class="field">&nbsp;<button id="btn-auto-angle" class="btn small">по длинной стороне</button></label>
+            <label class="field">Запас за границей, м <input id="sv-margin" type="number" step="1" inputmode="decimal"></label>
+            <label class="field">Скорость, м/с <input id="sv-speed" type="number" step="0.5" inputmode="decimal"></label>
+          </div>
+          <div id="survey-result"></div>
+          <button id="btn-make-grid" class="btn primary wide" disabled>Создать точки миссии из сетки</button>
+          <p class="hint">Камера: DJI Mini 5 Pro, снимок 8192×6144 (50 МП), угол обзора 84° — по спецификациям DJI.
+            Длинная сторона снимка — поперёк галса, камера вниз (−90°).</p>
+        </details>
+      </section>
+
+      <!-- Рельеф -->
+      <section>
+        <details id="terrain-box">
+          <summary><h2>Учёт рельефа</h2></summary>
+          <div class="row">
+            <button id="btn-home" class="btn">Указать точку взлёта</button>
+            <span id="home-info" class="hint"></span>
+          </div>
+          <div class="grid">
+            <label class="field">Источник высот
+              <select id="tr-source">
+                <option value="online">онлайн (Terrain Tiles, ~30 м)</option>
+                <option value="local">свой DGM (файл XYZ)</option>
+              </select>
+            </label>
+            <label class="field">Высота над землёй, м <input id="tr-agl" type="number" step="1" inputmode="decimal"></label>
+            <label class="field">Высота взлёта (NHN), м <input id="tr-homeElev" type="number" step="0.01" inputmode="decimal" placeholder="из модели"></label>
+            <label class="field">&nbsp;<button id="btn-dgm" class="btn small">Загрузить DGM (XYZ)…</button></label>
+          </div>
+          <input id="file-dgm" type="file" accept=".xyz,.txt,.csv,.asc,text/plain" multiple hidden>
+          <p id="dgm-info" class="hint"></p>
+          <div class="row">
+            <button id="btn-apply-terrain" class="btn primary">Пересчитать высоты по рельефу</button>
+            <button id="btn-check-terrain" class="btn">Проверить запас</button>
+          </div>
+          <div id="terrain-result"></div>
+          <p class="hint warn">Взлетать нужно именно из точки H — все высоты считаются от неё.
+            В модели рельефа нет деревьев, зданий, мачт и проводов: держите запас.</p>
+        </details>
+      </section>
+
+      <!-- Список точек -->
+      <section>
+        <div class="row between">
+          <h2>Точки</h2>
+          <label class="toggle"><input id="add-mode" type="checkbox" checked> ставить кликом</label>
+        </div>
+        <p class="hint">Клик по карте — новая точка в конец. Клик по линии — вставить точку. Точки можно перетаскивать.</p>
+        <ol id="point-list"></ol>
+        <button id="btn-clear" class="btn small danger">Удалить все точки</button>
+      </section>
+
+      <!-- Выбранная точка -->
+      <section id="editor-box" hidden>
+        <h2 id="editor-title">Точка</h2>
+        <div id="editor" class="grid"></div>
+        <p class="hint">Пустое поле = значение миссии по умолчанию.</p>
+      </section>
+
+      <!-- Экспорт / импорт -->
+      <section>
+        <h2>Файлы</h2>
+        <button id="btn-kmz" class="btn primary wide">Экспорт KMZ для DJI Fly</button>
+        <div class="row">
+          <button id="btn-import-csv" class="btn">Импорт точек (CSV/TXT)</button>
+          <button id="btn-export-csv" class="btn">Экспорт CSV</button>
+        </div>
+        <div class="row">
+          <button id="btn-save-json" class="btn">Сохранить миссию (JSON)</button>
+          <button id="btn-save-project" class="btn">Сохранить весь проект</button>
+          <button id="btn-open-json" class="btn">Открыть файл JSON</button>
+          <input id="file-json" type="file" accept=".json,application/json" hidden>
+        </div>
+        <p class="hint warn">Первый полёт — на открытом месте, на малой высоте. Категория Open: максимум 120 м, соблюдать зоны ограничений.</p>
+      </section>
+    </aside>
+  </div>
+
+  <!-- Окно с инструкцией -->
+  <div id="help" class="modal" hidden>
+    <div class="modal-box">
+      <button class="btn small close" data-close>✕</button>
+      <h2>Как загрузить миссию в DJI Fly</h2>
+      <p>DJI Fly не умеет открывать KMZ напрямую. Поэтому файл подменяют:</p>
+      <ol>
+        <li>В DJI Fly на пульте RC 2 создайте <b>любую миссию</b> (2–3 точки) и сохраните её.</li>
+        <li>Выключите DJI Fly. Подключите пульт к Mac кабелем USB‑C.<br>
+          <span class="hint">На Mac нужна программа для Android-устройств, например OpenMTP или Android File Transfer.</span></li>
+        <li>Откройте на пульте папку<br><code>Android/data/dji.go.v5/files/waypoint/</code><br>
+          Там папки с длинными именами — найдите самую новую (это ваша миссия). Внутри файл <code>&lt;то же имя&gt;.kmz</code>.</li>
+        <li>Скопируйте имя этого файла. Переименуйте наш экспортированный KMZ <b>точно так же</b> и замените им файл на пульте.</li>
+        <li>Запустите DJI Fly, откройте эту миссию и проверьте точки на карте <b>до</b> взлёта.</li>
+      </ol>
+      <h3>Безопасность</h3>
+      <ul>
+        <li>Первый тест — на открытом месте, на малой высоте (например 20–30 м), с несколькими точками.</li>
+        <li>Категория Open (EU): не выше 120 м над землёй, держать дрон в прямой видимости.</li>
+        <li>Проверить зоны ограничений (например, DIPUL / карта геозон) перед полётом.</li>
+        <li>Высоты в миссии — относительно точки взлёта, рельеф не учитывается. Учитывайте деревья, мачты, склоны.</li>
+        <li>Держите палец на кнопке паузы миссии на пульте.</li>
+      </ul>
+    </div>
+  </div>
+
+  <!-- Окно импорта точек -->
+  <div id="import" class="modal" hidden>
+    <div class="modal-box">
+      <button class="btn small close" data-close>✕</button>
+      <h2>Импорт точек из CSV / TXT</h2>
+      <div class="row">
+        <button id="imp-choose" class="btn">Выбрать файл…</button>
+        <span id="imp-filename" class="hint"></span>
+        <input id="imp-file" type="file" accept=".csv,.txt,.dat,.xyz,text/plain,text/csv" hidden>
+      </div>
+      <label class="field">…или вставьте текст
+        <textarea id="imp-text" rows="5" spellcheck="false" placeholder="P1;571234.56;5410321.12;432.15"></textarea>
+      </label>
+      <div class="grid" style="margin-top:8px">
+        <label class="field">Система координат <select id="imp-crs"></select></label>
+        <label class="field">Порядок столбцов <select id="imp-format"></select></label>
+        <label class="field">Высота из файла
+          <select id="imp-hmode">
+            <option value="ignore">не использовать (высота миссии)</option>
+            <option value="relative">это высота полёта над взлётом</option>
+            <option value="absolute">абсолютная (NHN) → пересчитать</option>
+          </select>
+        </label>
+        <label class="field">Добавить
+          <select id="imp-mode">
+            <option value="append">в конец маршрута</option>
+            <option value="replace">заменить все точки</option>
+          </select>
+        </label>
+        <label class="field imp-abs">Высота точки взлёта (NHN), м <input id="imp-h0" type="number" step="0.1" inputmode="decimal"></label>
+        <label class="field imp-abs">Пролёт над точкой, м <input id="imp-offset" type="number" step="1" value="30" inputmode="decimal"></label>
+      </div>
+      <p class="hint imp-abs">Высота полёта = H точки − H взлёта + пролёт над точкой.</p>
+      <div id="imp-preview"></div>
+      <div class="row" style="margin-top:10px">
+        <button id="imp-ok" class="btn primary" disabled>Добавить точки</button>
+        <button class="btn" data-close>Отмена</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/proj4js/2.11.0/proj4.js"></script>
+  <script src="js/mission.js"></script>
+  <script src="js/geodesy.js"></script>
+  <script src="js/survey.js"></script>
+  <script src="js/terrain.js"></script>
+  <script src="js/kmz.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
