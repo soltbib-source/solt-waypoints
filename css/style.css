@@ -204,3 +204,6 @@ code { background: var(--bg); padding: 1px 4px; border-radius: 4px; font-size: 1
   background: rgba(0,0,0,.8); color: #fff; padding: 8px 14px; border-radius: 6px; font-size: 13px;
   max-width: 80%; text-align: center; opacity: 0; pointer-events: none; transition: opacity .3s; }
 #toast.show { opacity: 1; }
+.flst-chip.ok { background: #34c759; }
+.flst-chip a { color: #fff; text-decoration: none; margin-left: 3px; }
+.flst-label.ok { background: rgba(52,199,89,.85); }
