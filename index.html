@@ -112,13 +112,15 @@
             <div class="grid">
               <label class="field">Запас вокруг Flurstück, м <input id="sv-parcelBuffer" type="number" step="1" inputmode="decimal"></label>
               <label class="field">&nbsp;<button id="btn-flst-clear" class="btn small">Сбросить Flurstücke</button></label>
+              <label class="toggle wide"><input id="sv-strictBounds" type="checkbox"> Летать строго по границам: только над своими Flurstücke и где владелец дал согласие</label>
+              <label class="field" id="inset-field">Отступ галсов от границы, м <input id="sv-boundaryInset" type="number" step="0.5" inputmode="decimal"></label>
             </div>
           </div>
           <div class="grid">
             <label class="field wide">Тип съёмки <select id="sv-pattern"></select></label>
             <label class="field" id="tilt-field">Наклон камеры для 3D, ° <input id="sv-tilt" type="number" step="5" inputmode="decimal"></label>
             <label class="field">&nbsp;<button id="btn-sv-preset" class="btn small">Рекомендуемые настройки</button></label>
-            <label class="toggle wide" id="split-field"><input id="sv-splitPasses" type="checkbox"> Второй проход — отдельной миссией (на свой аккумулятор)</label>
+            <label class="toggle wide" id="split-field"><input id="sv-splitPasses" type="checkbox"> Каждый проход — отдельной миссией (на свой аккумулятор)</label>
           </div>
           <p class="hint" id="pattern-hint"></p>
           <div class="grid">
