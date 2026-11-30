@@ -146,9 +146,12 @@ function allowedZone(parcels, inset) {
   };
   const outer = rings(shape);
   let inner = outer, insetOk = true;
-  if (inset > 0) {
+  // Даже при отступе 0 галсы и обходы кладём на 0,3 м внутрь — иначе путь «по самой границе»
+  // нельзя отличить от пересечения границы
+  const eff = Math.max(inset, 0.3);
+  if (eff > 0) {
     let small = null;
-    try { small = turf.buffer(shape, -inset, { units: 'meters', steps: 2 }); } catch (e) { small = null; }
+    try { small = turf.buffer(shape, -eff, { units: 'meters', steps: 2 }); } catch (e) { small = null; }
     if (small && small.geometry && turf.area(small) > 1) {
       small = turf.simplify(small, { tolerance: 0.000002, highQuality: true });
       inner = rings(small);

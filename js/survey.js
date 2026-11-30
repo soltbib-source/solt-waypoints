@@ -384,8 +384,10 @@ function addHomeLegs(photos, zone, crs, splitPasses) {
   const toLL = ([x, y]) => { const [lng, lat] = proj4(mc, 'EPSG:4326', [x, y]); return { lat: lat, lng: lng }; };
   const outer = zone.outer.map(r => r.map(toXY));
   const inner = zone.inner.map(r => r.map(toXY));
-  const home = toXY(zone.home);
-  if (!pointInRings(home, outer)) return { photos: photos, unresolved: 0 };   // взлёт вне зоны — об этом отдельное предупреждение
+  let home = toXY(zone.home);
+  if (!pointInZone(home, outer)) return { photos: photos, unresolved: 0 };   // взлёт вне зоны — об этом отдельное предупреждение
+  // Точка взлёта на самой границе — для расчёта пути сдвигаем её чуть внутрь (к ближайшей точке контура с отступом)
+  if (!pointInRings(home, inner)) home = nearestOnRings(home, inner) || home;
 
   // Миссии: по проходам (если каждый — отдельно) или одна общая
   const groups = [];
@@ -409,6 +411,27 @@ function addHomeLegs(photos, zone, crs, splitPasses) {
     if (zone.back) out.push(...leg(toXY([last.lat, last.lng]), home, last));
   });
   return { photos: out, unresolved: unresolved };
+}
+
+// Точка внутри зоны или на её границе (допуск tol, м — точность клика по карте)
+function pointInZone(q, rings, tol) {
+  if (pointInRings(q, rings)) return true;
+  const n = nearestOnRings(q, rings);
+  return !!n && Math.hypot(n[0] - q[0], n[1] - q[1]) <= (tol === undefined ? 1 : tol);
+}
+
+// Ближайшая к q точка на сторонах колец
+function nearestOnRings(q, rings) {
+  let best = null, bd = Infinity;
+  rings.forEach(r => r.forEach((a, i) => {
+    const b = r[(i + 1) % r.length];
+    const dx = b[0] - a[0], dy = b[1] - a[1], L2 = dx * dx + dy * dy;
+    const k = L2 ? Math.max(0, Math.min(1, ((q[0] - a[0]) * dx + (q[1] - a[1]) * dy) / L2)) : 0;
+    const p = [a[0] + k * dx, a[1] + k * dy];
+    const d = Math.hypot(p[0] - q[0], p[1] - q[1]);
+    if (d < bd) { bd = d; best = p; }
+  }));
+  return best;
 }
 
 // Точка внутри зоны (правило чёт-нечет по всем кольцам)

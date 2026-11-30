@@ -731,7 +731,7 @@ function homeWarning() {
   if (!s.parcels.length) return '';
   if (!h) return '<p class="hint">Укажите точку взлёта (раздел «Учёт рельефа») — проверю, что путь к первой точке и обратно не идёт над соседями.</p>';
   const zone = allowedZone(s.parcels.concat(s.consented), 0);
-  const inside = zone && pointInRings(utmXY(h), zone.outer.map(r => r.map(utmXY)));
+  const inside = zone && pointInZone(utmXY(h), zone.outer.map(r => r.map(utmXY)));
   return inside ? '' : '<div class="warning">Точка взлёта вне ваших Flurstücke. ' +
     'К первой точке и при возврате домой дрон летит по прямой — над соседями. Взлетайте со своего участка.</div>';
 }
