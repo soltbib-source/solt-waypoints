@@ -481,19 +481,20 @@ function drawSurveyLayers() {
   polyLayer.setLatLngs(s.polygon);
   gridLayer.clearLayers();
   drawParcelLayers();
-  currentGrid = buildSurvey(s, mission.crs);
+  currentZone = getZone();
+  currentGrid = buildSurvey(s, mission.crs, currentZone);
   scheduleNeighbourCheck();
   if (!currentGrid) return;
   currentGrid.lines.forEach(l =>
     L.polyline(l, { color: '#00c2ff', weight: 1.5, dashArray: '5 5', interactive: false }).addTo(gridLayer));
-  // Переходы между галсами
-  for (let i = 0; i < currentGrid.lines.length - 1; i++) {
-    L.polyline([currentGrid.lines[i][1], currentGrid.lines[i + 1][0]],
-      { color: '#00c2ff', weight: 1, opacity: 0.6, interactive: false }).addTo(gridLayer);
-  }
+  // Настоящий путь дрона по точкам (с переходами и обходами по границе)
+  L.polyline(currentGrid.photos.map(ph => [ph.lat, ph.lng]),
+    { color: '#00c2ff', weight: 1, opacity: 0.7, interactive: false }).addTo(gridLayer);
   currentGrid.photos.forEach(ph =>
-    L.circleMarker([ph.lat, ph.lng], { radius: 2.5, color: '#fff', weight: 1, fillColor: '#00c2ff',
-      fillOpacity: 1, interactive: false }).addTo(gridLayer));
+    L.circleMarker([ph.lat, ph.lng], ph.photo === false
+      ? { radius: 2.5, color: '#00c2ff', weight: 1.5, fillColor: '#fff', fillOpacity: 1, interactive: false }   // обход, без снимка
+      : { radius: 2.5, color: '#fff', weight: 1, fillColor: '#00c2ff', fillOpacity: 1, interactive: false })
+    .addTo(gridLayer));
 }
 
 function renderSurvey() {
@@ -551,22 +552,37 @@ function renderSurveyResult() {
       снимок на земле ${i.footAcross.toFixed(0)} × ${i.footAlong.toFixed(0)} м ·
       между галсами ${i.lineSpacing.toFixed(1)} м · между снимками ${i.photoSpacing.toFixed(1)} м</p>`;
   if (i.passes > 1) {
-    html += `<p class="hint">Проход 1: ${i.photosPerPass[0]} снимков, ≈ ${formatTime(passTimes[0])} мин ·
-      проход 2 (под 90°): ${i.photosPerPass[1]} снимков, ≈ ${formatTime(passTimes[1])} мин.
-      ${i.gimbal > -90 ? `Камера ${i.gimbal}°, смотрит по ходу полёта; галсы удлинены на ${i.ext.toFixed(0)} м с каждой стороны.` : ''}</p>`;
+    const rows = i.photosPerPass.map((n, k) =>
+      `Проход ${k + 1}: камера ${i.gimbalPerPass[k] === -90 ? 'вниз' : i.gimbalPerPass[k] + '°'}, ` +
+      `снимков: ${n}, ≈ ${formatTime(passTimes[k])} мин`);
+    html += `<p class="hint">${rows.join('<br>')}
+      ${i.tilted ? `<br>Наклонная камера смотрит по ходу полёта; такие галсы удлинены на ${i.ext.toFixed(0)} м с каждой стороны.` : ''}</p>`;
   }
   html += '<div id="flst-warn"></div>';
 
   const warn = [];
   if (mission.survey.height > EU_MAX_HEIGHT) warn.push(`Высота больше ${EU_MAX_HEIGHT} м (предел категории Open).`);
-  const maxPts = split ? Math.max(...i.photosPerPass) : i.photos;
+  if (i.clipped) {
+    html += `<p class="hint">✓ Полёт только над вашими Flurstücke${mission.survey.consented.length ? ' и участками с согласием' : ''},
+      галсы не ближе ${mission.survey.boundaryInset} м к границе${i.detours ? `; точек обхода по границе: ${i.detours}` : ''}.</p>`;
+    if (currentZone && !currentZone.insetOk) {
+      warn.push('Участок слишком узкий для такого отступа от границы — галсы лежат прямо по границе. Уменьшите отступ.');
+    }
+    if (i.unresolved) {
+      warn.push(`${i.unresolved} переход(ов) между галсами не удалось провести внутри участка — ` +
+        'дрон срежет над соседями. Посмотрите красные участки ниже.');
+    }
+    if (!i.photos) warn.push('Внутри разрешённой зоны не поместилось ни одного галса. Уменьшите отступ от границы.');
+  }
+  html += homeWarning();
+  const maxPts = split ? Math.max(...pointsPerPass(i)) : i.points;
   if (maxPts > DJI_FLY_POINTS_HINT) {
     warn.push(`${maxPts} точек — больше ${DJI_FLY_POINTS_HINT}. DJI Fly может не загрузить такую миссию. ` +
       'Уменьшите перекрытие, поднимите высоту или разделите участок.');
   }
   const maxTime = split ? Math.max(...passTimes) : st.time;
   if (maxTime > 20 * 60) warn.push('Дольше 20 минут — может не хватить одного аккумулятора.' +
-    (i.passes > 1 && !split ? ' Включите «Второй проход — отдельной миссией».' : ''));
+    (i.passes > 1 && !split ? ' Включите «Каждый проход — отдельной миссией».' : ''));
   html += warn.map(w => `<div class="warning">${w}</div>`).join('');
   box.innerHTML = html;
   renderNeighbourWarning();
@@ -581,6 +597,7 @@ const SV_LIMITS = {
   margin: { min: 0, max: 200 },
   speed: LIMITS.speed,
   tilt: { min: -85, max: -30 },
+  boundaryInset: { min: 0, max: 20 },
   parcelBuffer: { min: 0, max: 100 }
 };
 
@@ -591,7 +608,11 @@ const PATTERN_HINTS = {
   single: 'Один проход, камера вниз. Хватает для ортофото, плана и точек на ровном участке.',
   cross: 'Две сетки крест-накрест, камера вниз. Точнее высоты (DGM, объёмы), но снимков и времени вдвое больше.',
   oblique: 'Две сетки крест-накрест, камера наклонена и смотрит вперёд. На змейке каждый объект снимается ' +
-    'с 4 сторон — так 3Dsurvey строит фасады, откосы и стенки. Для высоких зданий поднимите высоту полёта выше крыши.'
+    'с 4 сторон — так 3Dsurvey строит фасады, откосы и стенки. Для высоких зданий поднимите высоту полёта выше крыши.',
+  nadir_oblique: 'Сначала проход камерой вниз — чистое ортофото и рельеф. Затем наклонный проход под 90° — ' +
+    'боковые виды с 2 сторон. Хорошо для откосов, отвалов, невысоких построек.',
+  full3d: 'Камера вниз + два наклонных прохода крест-накрест: чистое ортофото и все 4 стороны объектов. ' +
+    'Лучшее качество 3D, но 3 прохода — обычно 3 аккумулятора.'
 };
 
 function renderSurveyInputs() {
@@ -599,7 +620,7 @@ function renderSurveyInputs() {
   Object.keys(SV_LIMITS).forEach(k => { $('sv-' + k).value = s[k]; });
   $('sv-pattern').value = s.pattern;
   $('sv-splitPasses').checked = s.splitPasses;
-  $('tilt-field').hidden = s.pattern !== 'oblique';
+  $('tilt-field').hidden = !patternHasTilt(s.pattern);
   $('split-field').hidden = s.pattern === 'single';
   $('pattern-hint').textContent = PATTERN_HINTS[s.pattern] || '';
 }
@@ -653,16 +674,20 @@ $('btn-make-grid').addEventListener('click', () => {
   mission.points = gridToPoints(currentGrid, s, split ? 1 : 0);
   mission.terrain.agl = s.height;   // для учёта рельефа — та же высота над землёй
   if (split) {
-    // Второй проход — копия миссии с точками прохода 2
+    // Остальные проходы — копии миссии с точками своего прохода
     const base = mission.name.replace(/ — проход \d$/, '');
     mission.name = base + ' — проход 1';
-    const m2 = normalizeMission(JSON.parse(JSON.stringify(mission)));
-    m2.id = makeId();
-    m2.name = base + ' — проход 2';
-    m2.points = gridToPoints(currentGrid, s, 2);
-    missions.splice(missions.indexOf(mission) + 1, 0, m2);
+    const n = currentGrid.info.passes;
+    let pos = missions.indexOf(mission);
+    for (let k = 2; k <= n; k++) {
+      const mk = normalizeMission(JSON.parse(JSON.stringify(mission)));
+      mk.id = makeId();
+      mk.name = base + ' — проход ' + k;
+      mk.points = gridToPoints(currentGrid, s, k);
+      missions.splice(++pos, 0, mk);
+    }
     renderMissionSelect();
-    toast(`Созданы 2 миссии: «${mission.name}» и «${m2.name}». Каждую экспортируйте в KMZ отдельно.`);
+    toast(`Создано миссий: ${n} («${base} — проход 1…${n}»). Каждую экспортируйте в KMZ отдельно.`);
   }
   renderTerrainInputs();
   selected = -1;
@@ -675,6 +700,50 @@ const parcelLayer = L.layerGroup().addTo(map);     // выбранные Flurst�
 const affectedLayer = L.layerGroup().addTo(map);   // соседи, которые задевает съёмка
 let clickedLayer = null;                           // подсветка участка под кликом
 let neighbour = { key: '', status: 'idle', list: [], msg: '' };
+let currentZone = null;                            // разрешённая зона полёта (или null)
+let zoneCache = { key: '', zone: null };
+const consentLayer = L.layerGroup().addTo(map);    // соседи с согласием + граница зоны
+
+// Разрешённая зона: свои Flurstücke + соседи с согласием (только в режиме «строго по границам»)
+function getZone() {
+  const s = mission.survey;
+  if (!s.parcels.length || !s.strictBounds) return null;
+  const all = s.parcels.concat(s.consented);
+  const key = JSON.stringify([all.map(p => p.id), s.boundaryInset]);
+  if (key !== zoneCache.key) {
+    let zone = null;
+    try { zone = allowedZone(all, s.boundaryInset); } catch (e) { console.warn('Зона полёта', e); }
+    zoneCache = { key: key, zone: zone };
+  }
+  // Точка взлёта и возврат домой — для обхода по границе на пути туда и обратно
+  return zoneCache.zone && Object.assign({}, zoneCache.zone,
+    { home: mission.terrain.home, back: mission.finishAction === 'goHome' });
+}
+
+// Точек маршрута в каждом проходе (снимки + точки обхода)
+function pointsPerPass(i) {
+  return i.photosPerPass.map((n, k) => currentGrid.photos.filter(ph => ph.pass === k + 1).length);
+}
+
+// Взлёт и возврат: DJI летит к первой точке и домой по прямой
+function homeWarning() {
+  const s = mission.survey, h = mission.terrain.home;
+  if (!s.parcels.length) return '';
+  if (!h) return '<p class="hint">Укажите точку взлёта (раздел «Учёт рельефа») — проверю, что путь к первой точке и обратно не идёт над соседями.</p>';
+  const zone = allowedZone(s.parcels.concat(s.consented), 0);
+  const inside = zone && pointInRings(utmXY(h), zone.outer.map(r => r.map(utmXY)));
+  return inside ? '' : '<div class="warning">Точка взлёта вне ваших Flurstücke. ' +
+    'К первой точке и при возврате домой дрон летит по прямой — над соседями. Взлетайте со своего участка.</div>';
+}
+const utmXY = (ll) => proj4('EPSG:4326', 'EPSG:25832', [ll[1], ll[0]]);
+
+// Согласие владельца соседнего Flurstück: разрешить / отозвать пролёт
+function setConsent(p, on) {
+  const s = mission.survey;
+  s.consented = s.consented.filter(q => q.id !== p.id);
+  if (on) s.consented.push({ id: p.id, label: p.label, area: p.area, coords: p.coords });
+  changed();
+}
 let neighbourTimer = null;
 let flstAttribution = false;
 
@@ -727,6 +796,11 @@ async function openParcelPopup(latlng) {
   button('Использовать как участок съёмки', 'primary', () => setParcels([p]));
   if (s.parcels.length && !isOwn) button('Добавить к участку (' + s.parcels.map(q => q.label).join(' + ') + ')', '', () => setParcels(s.parcels.concat([p])));
   if (isOwn) button('Убрать из участка', 'danger', () => setParcels(s.parcels.filter(q => q.id !== p.id)));
+  const hasConsent = s.consented.some(q => q.id === p.id);
+  if (s.parcels.length && !isOwn) {
+    if (hasConsent) button('Отозвать согласие на пролёт', 'danger', () => setConsent(p, false));
+    else button('Владелец дал согласие на пролёт', '', () => setConsent(p, true));
+  }
   if ($('add-mode').checked) button('Поставить точку миссии здесь', '', () => addPointAt(latlng));
   popup.setContent(box);
 }
@@ -738,6 +812,7 @@ function setParcels(list) {
       !confirm('Заменить нарисованный участок контуром Flurstück?')) return;
   list = list.filter((p, i) => list.findIndex(q => q.id === p.id) === i);   // без повторов
   s.parcels = list.map(p => ({ id: p.id, label: p.label, area: p.area, coords: p.coords }));
+  s.consented = s.consented.filter(q => !s.parcels.some(p => p.id === q.id));   // свой — уже не сосед
   rebuildParcelPolygon();
   if (s.parcels.length) {
     s.angle = longestEdgeAngle(s.polygon, mission.crs);   // галсы вдоль длинной стороны
@@ -763,6 +838,7 @@ function rebuildParcelPolygon() {
 
 $('btn-flst-clear').addEventListener('click', () => {
   mission.survey.parcels = [];
+  mission.survey.consented = [];
   mission.survey.polygon = [];
   changed();
 });
@@ -784,8 +860,23 @@ function drawParcelLayers() {
       · ${total.toLocaleString('de-DE')} м²</div>` +
       (s.parcelsJoined === false
         ? '<div class="warning">Участки не соприкасаются — взята общая выпуклая оболочка.</div>' : '') +
-      '<p class="hint">Оранжевый пунктир — граница Flurstück, сплошной контур — участок съёмки с запасом.</p>';
+      (s.consented.length ? `<div class="flst-list">Согласие на пролёт: ${s.consented.map(p =>
+        `<span class="flst-chip ok">${xmlEscape(p.label)} <a href="#" data-unconsent="${xmlEscape(p.id)}" title="Отозвать">✕</a></span>`).join('')}</div>` : '') +
+      '<p class="hint">Оранжевый пунктир — граница Flurstück, сплошной контур — участок съёмки с запасом' +
+      (s.strictBounds ? ', зелёная линия — граница, за которую дрон не вылетает' : '') + '.</p>';
   }
+  $('sv-strictBounds').checked = s.strictBounds;
+  $('inset-field').hidden = !s.strictBounds;
+
+  // Соседи с согласием и граница зоны полёта
+  consentLayer.clearLayers();
+  s.consented.forEach(p => {
+    L.polygon(parcelLatLngs(p), { color: '#34c759', weight: 2, dashArray: '6 4', fillOpacity: 0.1, interactive: false })
+      .bindTooltip(p.label, { permanent: true, direction: 'center', className: 'flst-label ok' })
+      .addTo(consentLayer);
+  });
+  const zone = getZone();
+  if (zone) L.polygon(zone.inner, { color: '#34c759', weight: 1.5, fill: false, interactive: false }).addTo(consentLayer);
   // Подпись LGL нужна, пока на карте их данные
   const need = s.parcels.length > 0;
   if (need !== flstAttribution) {
@@ -802,15 +893,26 @@ function scheduleNeighbourCheck() {
     affectedLayer.clearLayers();
     return;
   }
-  const key = JSON.stringify([s.parcels.map(p => p.id), s.polygon, currentGrid.lines]);
+  const own = s.parcels.concat(s.consented).map(p => p.id);
+  const home = mission.terrain.home;
+  const key = JSON.stringify([own, s.polygon, currentGrid.lines, s.strictBounds, s.splitPasses, home, mission.finishAction, currentGrid.photos.length]);
   if (key === neighbour.key) return;
   neighbour = { key: key, status: 'loading', list: [], msg: '' };
   affectedLayer.clearLayers();
   clearTimeout(neighbourTimer);
   neighbourTimer = setTimeout(async () => {
-    const route = currentGrid.photos.map(ph => [ph.lat, ph.lng]);
+    // Маршрут вместе с полётом от точки взлёта и обратно
+    // Отдельные миссии (проходы) проверяем каждую со своим взлётом и возвратом
+    const split = currentGrid.info.passes > 1 && s.splitPasses;
+    const groups = split ? currentGrid.info.photosPerPass.map((n, k) => k + 1) : [0];
+    const routes = groups.map(k => {
+      let r = currentGrid.photos.filter(ph => !k || ph.pass === k).map(ph => [ph.lat, ph.lng]);
+      if (home) r = [home].concat(r, mission.finishAction === 'goHome' ? [home] : []);
+      return r;
+    });
     try {
-      const list = await findAffectedParcels(s.polygon, route, s.parcels.map(p => p.id));
+      // В режиме «строго по границам» важен только пролёт, а не площадь съёмки с запасом
+      const list = await findAffectedParcels(s.polygon, routes, own, s.strictBounds);
       if (neighbour.key !== key) return;   // за это время участок изменился
       neighbour = { key: key, status: 'done', list: list, msg: '' };
     } catch (e) {
@@ -839,16 +941,31 @@ function renderNeighbourWarning() {
   } else if (neighbour.status === 'error') {
     el.innerHTML = `<div class="warning">Соседей проверить не удалось: ${xmlEscape(neighbour.msg)}</div>`;
   } else if (neighbour.status === 'done' && neighbour.list.length) {
-    el.innerHTML = `<div class="warning">Съёмка заходит на соседние Flurstücke (${neighbour.list.length}):
+    const s = mission.survey;
+    el.innerHTML = `<div class="warning">${s.strictBounds ? 'Маршрут проходит над соседними' : 'Съёмка заходит на соседние'} Flurstücke (${neighbour.list.length}):
       <div class="flst-list">${neighbour.list.map(p =>
         `<span class="flst-chip bad">${xmlEscape(p.label)}</span>`).join('')}</div>
-      Нужно согласие владельцев на пролёт, либо уменьшите запас. Участки отмечены на карте красным.</div>`;
+      ${s.strictBounds ? '' : 'Включите «Летать строго по границам» или уменьшите запас. '}
+      Если владелец согласен — нажмите на его участок и «Владелец дал согласие на пролёт».
+      Участки отмечены на карте красным.</div>`;
   } else if (neighbour.status === 'done') {
     el.innerHTML = '<p class="hint">✓ Соседние Flurstücke не задеты.</p>';
   } else {
     el.innerHTML = '';
   }
 }
+
+$('sv-strictBounds').addEventListener('change', (ev) => {
+  mission.survey.strictBounds = ev.target.checked;
+  changed();
+});
+$('flst-selected').addEventListener('click', (ev) => {
+  const id = ev.target.dataset && ev.target.dataset.unconsent;
+  if (!id) return;
+  ev.preventDefault();
+  const p = mission.survey.consented.find(q => q.id === id);
+  if (p) setConsent(p, false);
+});
 
 /* ---------- Учёт рельефа ---------- */
 let homeMode = false;      // режим «указать точку взлёта»

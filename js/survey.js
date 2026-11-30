@@ -22,11 +22,29 @@ const DJI_FLY_POINTS_HINT = 200;  // ориентир по числу точек
 //  cross   — «крест»: две сетки под 90°, камера вниз: рельеф (DGM), объёмы, точнее по высоте
 //  oblique — 3D-модель: две сетки под 90°, камера наклонена и смотрит по ходу полёта,
 //            поэтому объекты снимаются со всех 4 сторон (фасады, откосы, отвалы)
+//  nadir_oblique — ортофото + 3D: проход камерой вниз, затем наклонный проход под 90°
+//            (наклонные снимки — с 2 сторон)
+//  full3d  — полное 3D: камера вниз + два наклонных прохода крест-накрест (все 4 стороны)
 const SURVEY_PATTERNS = {
   single:  'Ортофото / план — 1 сетка, камера вниз',
   cross:   'Крест — рельеф, DGM, объёмы (2 сетки, камера вниз)',
-  oblique: '3D-модель — здания, откосы (2 сетки, камера наклонена)'
+  oblique: '3D-модель — здания, откосы (2 сетки, камера наклонена)',
+  nadir_oblique: 'Ортофото + 3D — 2 прохода: вниз и наклон',
+  full3d:  'Полное 3D — 3 прохода: вниз и 2 наклона крест-накрест'
 };
+
+// Проходы каждого типа: поворот галсов относительно «Направления галсов» (°)
+// и камера: вниз (false) или с наклоном (true)
+const SURVEY_PASSES = {
+  single:  [{ turn: 0, tilted: false }],
+  cross:   [{ turn: 0, tilted: false }, { turn: 90, tilted: false }],
+  oblique: [{ turn: 0, tilted: true }, { turn: 90, tilted: true }],
+  nadir_oblique: [{ turn: 0, tilted: false }, { turn: 90, tilted: true }],
+  full3d:  [{ turn: 0, tilted: false }, { turn: 90, tilted: true }, { turn: 0, tilted: true }]
+};
+
+// Есть ли в типе съёмки наклонная камера
+const patternHasTilt = (pattern) => (SURVEY_PASSES[pattern] || []).some(p => p.tilted);
 
 // Рекомендуемые настройки для Mini 5 Pro и обработки в 3Dsurvey.
 // Это обычная практика фотограмметрии, а не данные DJI:
@@ -36,7 +54,9 @@ const SURVEY_PATTERNS = {
 const SURVEY_PRESETS = {
   single:  { height: 60, overlapFront: 80, overlapSide: 70, tilt: -65, speed: 5 },
   cross:   { height: 60, overlapFront: 80, overlapSide: 70, tilt: -65, speed: 5 },
-  oblique: { height: 60, overlapFront: 80, overlapSide: 75, tilt: -65, speed: 5 }
+  oblique: { height: 60, overlapFront: 80, overlapSide: 75, tilt: -65, speed: 5 },
+  nadir_oblique: { height: 60, overlapFront: 80, overlapSide: 75, tilt: -65, speed: 5 },
+  full3d:  { height: 60, overlapFront: 80, overlapSide: 75, tilt: -65, speed: 5 }
 };
 
 // Параметры съёмки по умолчанию
@@ -51,7 +71,10 @@ function newSurvey() {
     margin: 0,          // м, вылет галсов за границу участка
     speed: 5,           // м/с
     tilt: -65,          // наклон камеры для 3D, ° (−90 = вниз)
-    splitPasses: true,  // второй проход (крест/3D) — отдельной миссией
+    splitPasses: true,  // каждый проход — отдельной миссией
+    strictBounds: true, // летать только над своими Flurstücke (и где есть согласие)
+    boundaryInset: 2,   // м, отступ галсов от границы (запас на точность GPS)
+    consented: [],      // соседние Flurstücke, владельцы которых дали согласие
     parcels: [],        // выбранные Flurstücke: [{ id, label, area, coords }]
     parcelBuffer: 10    // м, запас вокруг Flurstücke
   };
@@ -107,10 +130,12 @@ function longestEdgeAngle(polygon, crs) {
 /*
   Рассчитать одну сетку галсов в направлении angle (°).
   extraExt — на сколько метров удлинить каждый галс с обоих концов (для наклонной камеры).
+  clip — разрешённая зона полёта (кольца [[lat, lng], ...]) или null.
+         Если задана, галсы кладутся только внутри неё и обрезаются по её границе.
   Возвращает { lines: [[[lat,lng],[lat,lng]], ...], photos: [{lat, lng, heading}], info: {...} }
   или null, если в полигоне меньше 3 вершин.
 */
-function buildGrid(s, crs, angle, extraExt) {
+function buildGrid(s, crs, angle, extraExt, clip) {
   if (!s.polygon || s.polygon.length < 3) return null;
 
   const mc = metricCrs(crs, s.polygon[0][1]);
@@ -128,55 +153,68 @@ function buildGrid(s, crs, angle, extraExt) {
   const a = angle * Math.PI / 180;
   const d = [Math.sin(a), Math.cos(a)];      // направление галса (Восток, Север)
   const p = [Math.cos(a), -Math.sin(a)];     // перпендикуляр
-  const uv = xy.map(([x, y]) => [x * d[0] + y * d[1], x * p[0] + y * p[1]]);
+  const toUV = ([x, y]) => [x * d[0] + y * d[1], x * p[0] + y * p[1]];
+  const uv = xy.map(toUV);
   const fromUV = (u, v) => toLL(u * d[0] + v * p[0], u * d[1] + v * p[1]);
 
-  const vs = uv.map(q => q[1]);
-  const vMin = Math.min(...vs), vMax = Math.max(...vs);
-  const nLines = Math.max(1, Math.ceil((vMax - vMin) / lineSpacing) + 1);
-  const vStart = (vMin + vMax) / 2 - (nLines - 1) * lineSpacing / 2;
+  // Разрешённая зона в тех же осях
+  const clipUV = clip ? clip.map(r => r.map(([lat, lng]) => toUV(proj4('EPSG:4326', mc, [lng, lat])))) : null;
+
+  let vMin = Math.min(...uv.map(q => q[1])), vMax = Math.max(...uv.map(q => q[1]));
+  let vLines = [];
+  if (clipUV) {
+    // Галсы — только внутри зоны: делим её ширину на равные полосы, галс — по середине полосы
+    const cv = [].concat(...clipUV).map(q => q[1]);
+    vMin = Math.max(vMin, Math.min(...cv));
+    vMax = Math.min(vMax, Math.max(...cv));
+    if (vMax <= vMin) return emptyGrid();
+    const n = Math.max(1, Math.ceil((vMax - vMin) / lineSpacing));
+    for (let i = 0; i < n; i++) vLines.push(vMin + (i + 0.5) * (vMax - vMin) / n);
+  } else {
+    const n = Math.max(1, Math.ceil((vMax - vMin) / lineSpacing) + 1);
+    const vStart = (vMin + vMax) / 2 - (n - 1) * lineSpacing / 2;
+    for (let i = 0; i < n; i++) vLines.push(vStart + i * lineSpacing);
+  }
 
   const lines = [], photos = [];
   let k = 0;
-  for (let i = 0; i < nLines; i++) {
-    const vLine = vStart + i * lineSpacing;
+  vLines.forEach(vLine => {
     // Галс снимает полосу шириной lineSpacing. Длину галса берём такой,
     // чтобы покрыть всю часть участка внутри этой полосы (важно у косых краёв).
     const bandLo = Math.max(vMin, vLine - lineSpacing / 2);
     const bandHi = Math.min(vMax, vLine + lineSpacing / 2);
-    if (bandLo > bandHi) continue;
+    if (bandLo > bandHi) return;
 
     const us = [];
     // Вершины полигона внутри полосы
     uv.forEach(([u, v]) => { if (v >= bandLo && v <= bandHi) us.push(u); });
     // Пересечения сторон полигона с краями полосы
-    for (const v of [bandLo, bandHi]) {
-      for (let j = 0; j < uv.length; j++) {
-        const [u1, v1] = uv[j], [u2, v2] = uv[(j + 1) % uv.length];
-        if ((v1 <= v && v <= v2 || v2 <= v && v <= v1) && v1 !== v2) {
-          us.push(u1 + (v - v1) / (v2 - v1) * (u2 - u1));
-        }
-      }
-    }
-    if (us.length < 2) continue;
+    for (const v of [bandLo, bandHi]) us.push(...crossings(uv, v));
+    if (us.length < 2) return;
 
     // Галс от минимального до максимального пересечения (+ запас)
-    let u0 = Math.min(...us) - s.margin - extraExt, u1 = Math.max(...us) + s.margin + extraExt;
+    let pieces = [[Math.min(...us) - s.margin - extraExt, Math.max(...us) + s.margin + extraExt]];
+    // Обрезка по разрешённой зоне: остаются только куски внутри неё
+    if (clipUV) pieces = intersectIntervals(pieces, insideIntervals(clipUV, vLine)).filter(q => q[1] - q[0] > 0.5);
+    if (!pieces.length) return;
+
     // Змейка: каждый второй галс в обратную сторону
     const forward = k % 2 === 0;
-    if (!forward) [u0, u1] = [u1, u0];
     const heading = ((angle + (forward ? 0 : 180)) % 360 + 360) % 360;
+    if (!forward) pieces = pieces.reverse().map(([x, y]) => [y, x]);
 
-    const len = Math.abs(u1 - u0);
-    const n = Math.max(2, Math.ceil(len / photoSpacing) + 1);
-    for (let m = 0; m < n; m++) {
-      const u = u0 + (u1 - u0) * m / (n - 1);
-      const [lat, lng] = fromUV(u, vLine);
-      photos.push({ lat: lat, lng: lng, heading: heading });
-    }
-    lines.push([fromUV(u0, vLine), fromUV(u1, vLine)]);
+    pieces.forEach(([u0, u1]) => {
+      const len = Math.abs(u1 - u0);
+      const n = Math.max(2, Math.ceil(len / photoSpacing) + 1);
+      for (let m = 0; m < n; m++) {
+        const u = u0 + (u1 - u0) * m / (n - 1);
+        const [lat, lng] = fromUV(u, vLine);
+        photos.push({ lat: lat, lng: lng, heading: heading });
+      }
+      lines.push([fromUV(u0, vLine), fromUV(u1, vLine)]);
+    });
     k++;
-  }
+  });
 
   return {
     lines: lines,
@@ -192,30 +230,69 @@ function buildGrid(s, crs, angle, extraExt) {
       photos: photos.length
     }
   };
+
+  function emptyGrid() {
+    return { lines: [], photos: [], info: { area: polygonArea(xy), gsd: gsd, footAcross: footAcross,
+      footAlong: footAlong, lineSpacing: lineSpacing, photoSpacing: photoSpacing, lines: 0, photos: 0 } };
+  }
+}
+
+// Точки пересечения сторон кольца (в осях u, v) с прямой v = const → список u
+function crossings(ring, v) {
+  const out = [];
+  for (let j = 0; j < ring.length; j++) {
+    const [u1, v1] = ring[j], [u2, v2] = ring[(j + 1) % ring.length];
+    if ((v1 <= v && v < v2 || v2 <= v && v < v1)) out.push(u1 + (v - v1) / (v2 - v1) * (u2 - u1));
+  }
+  return out;
+}
+
+// Отрезки прямой v = const внутри зоны (все кольца, правило чёт-нечет — «дыры» учитываются)
+function insideIntervals(rings, v) {
+  const us = [].concat(...rings.map(r => crossings(r, v))).sort((x, y) => x - y);
+  const out = [];
+  for (let i = 0; i + 1 < us.length; i += 2) out.push([us[i], us[i + 1]]);
+  return out;
+}
+
+// Пересечение двух наборов отрезков [[a, b], ...]
+function intersectIntervals(A, B) {
+  const out = [];
+  A.forEach(([a0, a1]) => B.forEach(([b0, b1]) => {
+    const lo = Math.max(a0, b0), hi = Math.min(a1, b1);
+    if (hi > lo) out.push([lo, hi]);
+  }));
+  return out.sort((x, y) => x[0] - y[0]);
 }
 
 /*
-  Полная съёмка по типу s.pattern: одна или две сетки (вторая повёрнута на 90°).
+  Полная съёмка по типу s.pattern: 1–3 прохода (см. SURVEY_PASSES).
   У каждого снимка есть номер прохода (pass) и наклон камеры (gimbal).
+  zone — разрешённая зона полёта или null:
+    { inner: кольца с отступом от границы (галсы кладём внутри),
+      outer: кольца самой границы (её пересекать нельзя),
+      home: [lat, lng] точки взлёта или null, back: true — после миссии возврат домой },
+    кольца — [[lat, lng], ...].
 */
-function buildSurvey(s, crs) {
-  const oblique = s.pattern === 'oblique';
-  const gimbal = oblique ? s.tilt : -90;
+function buildSurvey(s, crs, zone) {
+  const passes = SURVEY_PASSES[s.pattern] || SURVEY_PASSES.single;
   // Наклонная камера смотрит вперёд: центр снимка на h / tan(наклона) впереди дрона.
-  // Удлиняем галсы на это расстояние, чтобы края участка тоже попали в кадр.
-  const ext = oblique ? s.height / Math.tan(Math.abs(s.tilt) * Math.PI / 180) : 0;
-  const angles = s.pattern === 'single' ? [s.angle] : [s.angle, s.angle + 90];
+  // Удлиняем такие галсы на это расстояние, чтобы края участка тоже попали в кадр.
+  const ext = s.height / Math.tan(Math.abs(s.tilt) * Math.PI / 180);
 
-  const grids = angles.map(a => buildGrid(s, crs, a, ext));
+  const grids = passes.map(ps => {
+    const g = buildGrid(s, crs, s.angle + ps.turn, ps.tilted ? ext : 0, zone ? zone.inner : null);
+    if (g) g.gimbal = ps.tilted ? s.tilt : -90;
+    return g;
+  });
   if (!grids[0]) return null;
 
-  // Второй проход начинаем с того конца, который ближе к концу первого
-  if (grids[1] && grids[0].photos.length && grids[1].photos.length) {
-    const end = grids[0].photos[grids[0].photos.length - 1];
-    const g = grids[1];
-    const dFirst = distance2D(end, g.photos[0]);
-    const dLast = distance2D(end, g.photos[g.photos.length - 1]);
-    if (dLast < dFirst) {
+  // Каждый следующий проход начинаем с того конца, который ближе к концу предыдущего
+  for (let i = 1; i < grids.length; i++) {
+    const prev = grids[i - 1].photos, g = grids[i];
+    if (!prev.length || !g.photos.length) continue;
+    const end = prev[prev.length - 1];
+    if (distance2D(end, g.photos[g.photos.length - 1]) < distance2D(end, g.photos[0])) {
       g.photos.reverse();
       g.photos.forEach(ph => { ph.heading = (ph.heading + 180) % 360; });
       g.lines.reverse();
@@ -223,40 +300,207 @@ function buildSurvey(s, crs) {
     }
   }
 
-  const photos = [], lines = [];
+  let photos = [];
+  const lines = [];
   grids.forEach((g, i) => {
-    g.photos.forEach(ph => photos.push(Object.assign(ph, { pass: i + 1, gimbal: gimbal })));
+    g.photos.forEach(ph => photos.push(Object.assign(ph, { pass: i + 1, gimbal: g.gimbal })));
     g.lines.forEach(l => lines.push(l));
   });
+
+  // Переходы между галсами — в обход по границе, если прямой путь выходит из зоны
+  let unresolved = 0;
+  if (zone && photos.length) {
+    const r = addDetours(photos, zone, crs, s.splitPasses);
+    photos = r.photos;
+    unresolved = r.unresolved;
+    if (zone.home) {
+      const h = addHomeLegs(photos, zone, crs, s.splitPasses);
+      photos = h.photos;
+      unresolved += h.unresolved;
+    }
+  }
 
   return {
     lines: lines,
     photos: photos,
     info: Object.assign({}, grids[0].info, {
       lines: lines.length,
-      photos: photos.length,
+      photos: photos.filter(ph => ph.photo !== false).length,
+      points: photos.length,                       // точек маршрута вместе с точками обхода
+      detours: photos.filter(ph => ph.photo === false).length,
+      unresolved: unresolved,                      // переходы, которые не удалось провести внутри зоны
+      clipped: !!zone,
       passes: grids.length,
       photosPerPass: grids.map(g => g.photos.length),
-      gimbal: gimbal,
+      gimbalPerPass: grids.map(g => g.gimbal),
+      tilted: passes.some(p => p.tilted),
       ext: ext
     })
   };
 }
 
+/*
+  Обход по границе зоны. Для каждой пары соседних точек маршрута проверяем,
+  что прямой путь между ними не пересекает границу (zone.outer). Если пересекает —
+  вставляем промежуточные точки (без фото) по контуру с отступом (zone.inner).
+  Возвращает { photos, unresolved } — unresolved = сколько переходов обойти не удалось.
+*/
+function addDetours(photos, zone, crs, splitPasses) {
+  const mc = metricCrs(crs, photos[0].lng);
+  const toXY = (ll) => proj4('EPSG:4326', mc, [ll[1], ll[0]]);
+  const toLL = ([x, y]) => { const [lng, lat] = proj4(mc, 'EPSG:4326', [x, y]); return { lat: lat, lng: lng }; };
+  const outer = zone.outer.map(r => r.map(toXY));
+  const inner = zone.inner.map(r => r.map(toXY));
+
+  const out = [photos[0]];
+  let unresolved = 0;
+  for (let i = 1; i < photos.length; i++) {
+    const A = photos[i - 1], B = photos[i];
+    // Между проходами, которые станут разными миссиями, дрон не летит
+    const skip = splitPasses && A.pass !== B.pass;
+    const a = toXY([A.lat, A.lng]), b = toXY([B.lat, B.lng]);
+    if (!skip && !segmentInside(a, b, outer)) {
+      const path = detourPath(a, b, inner, outer);
+      if (path) {
+        path.forEach(q => out.push(Object.assign(toLL(q),
+          { heading: A.heading, pass: A.pass, gimbal: A.gimbal, photo: false })));
+      } else {
+        unresolved++;
+      }
+    }
+    out.push(B);
+  }
+  return { photos: out, unresolved: unresolved };
+}
+
+/*
+  Путь от точки взлёта к первой точке каждой миссии и от последней — обратно.
+  DJI летит туда по прямой; если прямая выходит из зоны, добавляем в начало
+  (и в конец, при возврате домой) точки обхода по границе.
+*/
+function addHomeLegs(photos, zone, crs, splitPasses) {
+  const mc = metricCrs(crs, photos[0].lng);
+  const toXY = (ll) => proj4('EPSG:4326', mc, [ll[1], ll[0]]);
+  const toLL = ([x, y]) => { const [lng, lat] = proj4(mc, 'EPSG:4326', [x, y]); return { lat: lat, lng: lng }; };
+  const outer = zone.outer.map(r => r.map(toXY));
+  const inner = zone.inner.map(r => r.map(toXY));
+  const home = toXY(zone.home);
+  if (!pointInRings(home, outer)) return { photos: photos, unresolved: 0 };   // взлёт вне зоны — об этом отдельное предупреждение
+
+  // Миссии: по проходам (если каждый — отдельно) или одна общая
+  const groups = [];
+  photos.forEach(ph => {
+    const g = splitPasses ? ph.pass : 1;
+    if (!groups.length || groups[groups.length - 1].id !== g) groups.push({ id: g, list: [] });
+    groups[groups.length - 1].list.push(ph);
+  });
+
+  let unresolved = 0;
+  const leg = (from, to, ref) => {
+    if (segmentInside(from, to, outer)) return [];
+    const path = detourPath(from, to, inner, outer);
+    if (!path) { unresolved++; return []; }
+    return path.map(q => Object.assign(toLL(q), { heading: ref.heading, pass: ref.pass, gimbal: ref.gimbal, photo: false }));
+  };
+  const out = [];
+  groups.forEach(g => {
+    const first = g.list[0], last = g.list[g.list.length - 1];
+    out.push(...leg(home, toXY([first.lat, first.lng]), first), ...g.list);
+    if (zone.back) out.push(...leg(toXY([last.lat, last.lng]), home, last));
+  });
+  return { photos: out, unresolved: unresolved };
+}
+
+// Точка внутри зоны (правило чёт-нечет по всем кольцам)
+function pointInRings(q, rings) {
+  let inside = false;
+  rings.forEach(r => {
+    for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
+      const [xi, yi] = r[i], [xj, yj] = r[j];
+      if ((yi > q[1]) !== (yj > q[1]) && q[0] < (xj - xi) * (q[1] - yi) / (yj - yi) + xi) inside = !inside;
+    }
+  });
+  return inside;
+}
+
+// Отрезки ab и cd пересекаются (собственно, не касанием концов)
+function segmentsCross(a, b, c, d) {
+  const o = (p, q, r) => (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+  const d1 = o(c, d, a), d2 = o(c, d, b), d3 = o(a, b, c), d4 = o(a, b, d);
+  return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+}
+
+// Прямой путь a→b целиком внутри зоны
+function segmentInside(a, b, rings) {
+  for (const r of rings) {
+    for (let i = 0; i < r.length; i++) {
+      if (segmentsCross(a, b, r[i], r[(i + 1) % r.length])) return false;
+    }
+  }
+  const mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+  return pointInRings(mid, rings);
+}
+
+// Путь a→b по вершинам контура с отступом; null — если не нашли
+function detourPath(a, b, inner, outer) {
+  const dist = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1]);
+  let best = null, bestLen = Infinity;
+  inner.forEach(ring => {
+    const n = ring.length;
+    // Ближайшие вершины контура, к которым можно пролететь напрямую
+    const nearest = (p) => {
+      let bi = -1, bd = Infinity;
+      ring.forEach((v, i) => { const dd = dist(p, v); if (dd < bd && segmentInside(p, v, outer)) { bd = dd; bi = i; } });
+      return bi;
+    };
+    const i0 = nearest(a), i1 = nearest(b);
+    if (i0 < 0 || i1 < 0) return;
+    // Идём по контуру в обе стороны, берём более короткий путь
+    [1, -1].forEach(step => {
+      const path = [];
+      let i = i0, guard = 0;
+      while (true) {
+        path.push(ring[i]);
+        if (i === i1 || ++guard > n) break;
+        i = (i + step + n) % n;
+      }
+      if (path[path.length - 1] !== ring[i1]) return;
+      const pts = shortcut([a].concat(path, [b]), outer);
+      let len = 0;
+      for (let k = 1; k < pts.length; k++) len += dist(pts[k - 1], pts[k]);
+      if (len < bestLen) { bestLen = len; best = pts.slice(1, -1); }
+    });
+  });
+  return best;
+}
+
+// Убрать лишние вершины: летим к самой дальней точке пути, до которой можно напрямую
+function shortcut(pts, outer) {
+  const out = [pts[0]];
+  let i = 0;
+  while (i < pts.length - 1) {
+    let j = pts.length - 1;
+    while (j > i + 1 && !segmentInside(pts[i], pts[j], outer)) j--;
+    out.push(pts[j]);
+    i = j;
+  }
+  return out;
+}
+
 // Превратить сетку в точки миссии (фото в каждой точке).
-// pass — взять только этот проход (1 или 2), без него — все снимки.
+// pass — взять только этот проход (1, 2 или 3), без него — все снимки.
 function gridToPoints(grid, s, pass) {
   return grid.photos
     .filter(ph => !pass || ph.pass === pass)
     .map((ph, i) => {
       const p = newPoint(ph.lat, ph.lng);
-      p.name = 'F' + (i + 1);
+      p.name = (ph.photo === false ? 'P' : 'F') + (i + 1);   // P — точка обхода, без снимка
       p.height = s.height;
       p.speed = s.speed;
       p.gimbal = ph.gimbal;
       p.headingMode = 'fixed';
       p.heading = Math.round(ph.heading * 10) / 10;
-      p.action = 'photo';
+      p.action = ph.photo === false ? 'none' : 'photo';
       return p;
     });
 }

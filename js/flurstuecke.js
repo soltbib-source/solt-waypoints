@@ -128,13 +128,47 @@ function parcelsToPolygon(parcels, buffer) {
 }
 
 /*
+  Разрешённая зона полёта: свои Flurstücke + соседи с согласием владельца.
+  inset — отступ от границы внутрь (м), запас на точность GPS.
+  Возвращает { outer, inner, insetOk } — кольца [[lat, lng], ...] без повторной последней вершины:
+  outer — сама граница (пересекать нельзя), inner — граница с отступом (здесь кладём галсы).
+  insetOk = false, если с таким отступом зона исчезает (тогда inner = outer).
+*/
+function allowedZone(parcels, inset) {
+  if (!parcels.length) return null;
+  let shape = parcels.length === 1
+    ? parcelFeature(parcels[0])
+    : turf.union(turf.featureCollection(parcels.map(parcelFeature)));
+  const rings = (f) => {
+    const g = f.geometry;
+    const polys = g.type === 'Polygon' ? [g.coordinates] : g.coordinates;
+    return [].concat(...polys).map(r => r.slice(0, -1).map(([lng, lat]) => [lat, lng]));
+  };
+  const outer = rings(shape);
+  let inner = outer, insetOk = true;
+  if (inset > 0) {
+    let small = null;
+    try { small = turf.buffer(shape, -inset, { units: 'meters', steps: 2 }); } catch (e) { small = null; }
+    if (small && small.geometry && turf.area(small) > 1) {
+      small = turf.simplify(small, { tolerance: 0.000002, highQuality: true });
+      inner = rings(small);
+    } else {
+      insetOk = false;
+    }
+  }
+  return { outer: outer, inner: inner, insetOk: insetOk };
+}
+
+/*
   Какие соседние Flurstücke задевает съёмка.
-  polygon — участок съёмки (с запасом), route — маршрут сетки [[lat, lng], ...],
-  ownIds — id выбранных Flurstücke (их не считаем).
+  polygon — участок съёмки (с запасом), routes — маршруты [[[lat, lng], ...], ...]
+  (по одному на миссию: между отдельными миссиями дрон не летит),
+  ownIds — id своих Flurstücke и соседей с согласием (их не считаем).
+  routeOnly — считать только пролёт по маршруту (а не площадь съёмки с запасом).
   Возвращает массив { label, area, coords, overlap } (overlap — м² под участком съёмки).
 */
-async function findAffectedParcels(polygon, route, ownIds) {
-  const all = polygon.concat(route);
+async function findAffectedParcels(polygon, routes, ownIds, routeOnly) {
+  const all = polygon.concat(...routes);
   const bbox = utmBBox(all, 2);
   if ((bbox[2] - bbox[0]) * (bbox[3] - bbox[1]) > FLST.MAX_CHECK_AREA) {
     throw new Error('Участок слишком большой для проверки соседей.');
@@ -142,19 +176,19 @@ async function findAffectedParcels(polygon, route, ownIds) {
   const list = await fetchParcels(bbox);
 
   const area = turf.polygon([polygon.concat([polygon[0]]).map(([lat, lng]) => [lng, lat])]);
-  const line = route.length >= 2 ? turf.lineString(route.map(([lat, lng]) => [lng, lat])) : null;
+  const lines = routes.filter(r => r.length >= 2).map(r => turf.lineString(r.map(([lat, lng]) => [lng, lat])));
 
   const out = [];
   list.forEach(p => {
     if (ownIds.includes(p.id)) return;
     const f = parcelFeature(p);
     let overlap = 0;
-    try {
+    if (!routeOnly) try {
       const cut = turf.intersect(turf.featureCollection([area, f]));
       if (cut) overlap = turf.area(cut);
     } catch (e) { /* сложная геометрия — проверим только по маршруту */ }
     // Общая граница даёт «пересечение» нулевой площади — его не считаем
-    const crossed = overlap > 1 || (line && turf.booleanIntersects(line, f) && insideMoreThanTouch(line, f));
+    const crossed = overlap > 1 || lines.some(line => turf.booleanIntersects(line, f) && insideMoreThanTouch(line, f));
     if (crossed) out.push(Object.assign({}, p, { overlap: overlap }));
   });
   return out.sort((a, b) => b.overlap - a.overlap);
