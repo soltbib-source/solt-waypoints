@@ -22,8 +22,22 @@ const osmLayer = L.tileLayer(
   { maxZoom: 21, maxNativeZoom: 19,
     attribution: '© OpenStreetMap contributors' });
 
+// Границы Flurstücke BW (WMS LGL) — только при большом масштабе
+const flstWms = L.tileLayer.wms(FLST.WMS_URL, {
+  layers: FLST.WMS_LAYER, format: 'image/png', transparent: true, version: '1.3.0',
+  minZoom: FLST.MIN_ZOOM, maxZoom: 21, className: 'flst-wms', attribution: FLST.ATTRIBUTION
+});
+
 satLayer.addTo(map);
-L.control.layers({ 'Спутник': satLayer, 'Карта': osmLayer }).addTo(map);
+L.control.layers({ 'Спутник': satLayer, 'Карта': osmLayer }, { 'Flurstücke BW': flstWms }).addTo(map);
+// На спутнике линии Flurstücke рисуем светлыми (см. style.css)
+map.getContainer().classList.add('sat-on');
+map.on('baselayerchange', (ev) => map.getContainer().classList.toggle('sat-on', ev.layer === satLayer));
+map.on('overlayadd', (ev) => {
+  if (ev.layer === flstWms && map.getZoom() < FLST.MIN_ZOOM) {
+    toast('Flurstücke видны при большом приближении — приблизьте карту.');
+  }
+});
 L.control.scale({ imperial: false }).addTo(map);
 
 // Линия маршрута + широкая невидимая линия, чтобы по ней было легко попасть пальцем
@@ -35,11 +49,17 @@ let markers = [];
 map.on('click', (ev) => {
   if (homeMode) { setHome(ev.latlng); return; }
   if (drawMode) { addVertex(ev.latlng); return; }
+  // Слой Flurstücke включён — клик открывает участок
+  if (map.hasLayer(flstWms) && map.getZoom() >= FLST.MIN_ZOOM) { openParcelPopup(ev.latlng); return; }
   if (!$('add-mode').checked) return;
-  mission.points.push(newPoint(ev.latlng.lat, ev.latlng.lng));
+  addPointAt(ev.latlng);
+});
+
+function addPointAt(latlng) {
+  mission.points.push(newPoint(latlng.lat, latlng.lng));
   selected = mission.points.length - 1;
   changed();
-});
+}
 
 // Клик по линии — вставить точку в ближайший участок
 hitLine.on('click', (ev) => {
@@ -451,6 +471,7 @@ $('btn-undo-vertex').addEventListener('click', () => {
 $('btn-clear-poly').addEventListener('click', () => {
   if (!mission.survey.polygon.length || !confirm('Удалить участок?')) return;
   mission.survey.polygon = [];
+  mission.survey.parcels = [];
   changed();
 });
 
@@ -459,7 +480,9 @@ function drawSurveyLayers() {
   const s = mission.survey;
   polyLayer.setLatLngs(s.polygon);
   gridLayer.clearLayers();
-  currentGrid = buildGrid(s, mission.crs);
+  drawParcelLayers();
+  currentGrid = buildSurvey(s, mission.crs);
+  scheduleNeighbourCheck();
   if (!currentGrid) return;
   currentGrid.lines.forEach(l =>
     L.polyline(l, { color: '#00c2ff', weight: 1.5, dashArray: '5 5', interactive: false }).addTo(gridLayer));
@@ -510,6 +533,12 @@ function renderSurveyResult() {
   tmp.points = gridToPoints(g, mission.survey);
   const st = routeStats(tmp);
   const i = g.info;
+  // Время каждого прохода отдельно (если второй проход — отдельной миссией)
+  const passTimes = i.photosPerPass.map((n, k) => {
+    tmp.points = gridToPoints(g, mission.survey, k + 1);
+    return routeStats(tmp).time;
+  });
+  const split = i.passes > 1 && mission.survey.splitPasses;
   const area = i.area >= 10000 ? (i.area / 10000).toFixed(2) + ' га' : Math.round(i.area) + ' м²';
 
   let html = `<div class="stats" style="margin-top:10px">
@@ -521,16 +550,26 @@ function renderSurveyResult() {
     <p class="hint">Площадь ${area} · маршрут ${formatDist(st.distance)} ·
       снимок на земле ${i.footAcross.toFixed(0)} × ${i.footAlong.toFixed(0)} м ·
       между галсами ${i.lineSpacing.toFixed(1)} м · между снимками ${i.photoSpacing.toFixed(1)} м</p>`;
+  if (i.passes > 1) {
+    html += `<p class="hint">Проход 1: ${i.photosPerPass[0]} снимков, ≈ ${formatTime(passTimes[0])} мин ·
+      проход 2 (под 90°): ${i.photosPerPass[1]} снимков, ≈ ${formatTime(passTimes[1])} мин.
+      ${i.gimbal > -90 ? `Камера ${i.gimbal}°, смотрит по ходу полёта; галсы удлинены на ${i.ext.toFixed(0)} м с каждой стороны.` : ''}</p>`;
+  }
+  html += '<div id="flst-warn"></div>';
 
   const warn = [];
   if (mission.survey.height > EU_MAX_HEIGHT) warn.push(`Высота больше ${EU_MAX_HEIGHT} м (предел категории Open).`);
-  if (i.photos > DJI_FLY_POINTS_HINT) {
-    warn.push(`${i.photos} точек — больше ${DJI_FLY_POINTS_HINT}. DJI Fly может не загрузить такую миссию. ` +
+  const maxPts = split ? Math.max(...i.photosPerPass) : i.photos;
+  if (maxPts > DJI_FLY_POINTS_HINT) {
+    warn.push(`${maxPts} точек — больше ${DJI_FLY_POINTS_HINT}. DJI Fly может не загрузить такую миссию. ` +
       'Уменьшите перекрытие, поднимите высоту или разделите участок.');
   }
-  if (st.time > 20 * 60) warn.push('Дольше 20 минут — может не хватить одного аккумулятора.');
+  const maxTime = split ? Math.max(...passTimes) : st.time;
+  if (maxTime > 20 * 60) warn.push('Дольше 20 минут — может не хватить одного аккумулятора.' +
+    (i.passes > 1 && !split ? ' Включите «Второй проход — отдельной миссией».' : ''));
   html += warn.map(w => `<div class="warning">${w}</div>`).join('');
   box.innerHTML = html;
+  renderNeighbourWarning();
 }
 
 // Поля параметров съёмки
@@ -540,17 +579,53 @@ const SV_LIMITS = {
   overlapSide: { min: 10, max: 95 },
   angle: { min: 0, max: 359 },
   margin: { min: 0, max: 200 },
-  speed: LIMITS.speed
+  speed: LIMITS.speed,
+  tilt: { min: -85, max: -30 },
+  parcelBuffer: { min: 0, max: 100 }
+};
+
+// Список типов съёмки
+Object.entries(SURVEY_PATTERNS).forEach(([k, name]) => $('sv-pattern').add(new Option(name, k)));
+
+const PATTERN_HINTS = {
+  single: 'Один проход, камера вниз. Хватает для ортофото, плана и точек на ровном участке.',
+  cross: 'Две сетки крест-накрест, камера вниз. Точнее высоты (DGM, объёмы), но снимков и времени вдвое больше.',
+  oblique: 'Две сетки крест-накрест, камера наклонена и смотрит вперёд. На змейке каждый объект снимается ' +
+    'с 4 сторон — так 3Dsurvey строит фасады, откосы и стенки. Для высоких зданий поднимите высоту полёта выше крыши.'
 };
 
 function renderSurveyInputs() {
-  Object.keys(SV_LIMITS).forEach(k => { $('sv-' + k).value = mission.survey[k]; });
+  const s = mission.survey;
+  Object.keys(SV_LIMITS).forEach(k => { $('sv-' + k).value = s[k]; });
+  $('sv-pattern').value = s.pattern;
+  $('sv-splitPasses').checked = s.splitPasses;
+  $('tilt-field').hidden = s.pattern !== 'oblique';
+  $('split-field').hidden = s.pattern === 'single';
+  $('pattern-hint').textContent = PATTERN_HINTS[s.pattern] || '';
+}
+
+$('sv-pattern').addEventListener('change', (ev) => {
+  mission.survey.pattern = ev.target.value;
+  applySurveyPreset();
+});
+$('sv-splitPasses').addEventListener('change', (ev) => {
+  mission.survey.splitPasses = ev.target.checked;
+  changed();
+});
+$('btn-sv-preset').addEventListener('click', applySurveyPreset);
+
+// Рекомендуемые настройки для выбранного типа съёмки
+function applySurveyPreset() {
+  Object.assign(mission.survey, SURVEY_PRESETS[mission.survey.pattern]);
+  renderSurveyInputs();
+  changed();
 }
 
 Object.keys(SV_LIMITS).forEach(k => $('sv-' + k).addEventListener('change', (ev) => {
   const v = parseNum(ev.target.value);
   if (isFinite(v)) mission.survey[k] = clamp(v, SV_LIMITS[k]);
   ev.target.value = mission.survey[k];
+  if (k === 'parcelBuffer') rebuildParcelPolygon();
   changed();
 }));
 
@@ -573,13 +648,207 @@ $('btn-auto-angle').addEventListener('click', () => {
 $('btn-make-grid').addEventListener('click', () => {
   if (!currentGrid) return;
   if (mission.points.length && !confirm('Заменить текущие точки миссии точками сетки?')) return;
-  mission.points = gridToPoints(currentGrid, mission.survey);
-  mission.terrain.agl = mission.survey.height;   // для учёта рельефа — та же высота над землёй
+  const s = mission.survey;
+  const split = currentGrid.info.passes > 1 && s.splitPasses;
+  mission.points = gridToPoints(currentGrid, s, split ? 1 : 0);
+  mission.terrain.agl = s.height;   // для учёта рельефа — та же высота над землёй
+  if (split) {
+    // Второй проход — копия миссии с точками прохода 2
+    const base = mission.name.replace(/ — проход \d$/, '');
+    mission.name = base + ' — проход 1';
+    const m2 = normalizeMission(JSON.parse(JSON.stringify(mission)));
+    m2.id = makeId();
+    m2.name = base + ' — проход 2';
+    m2.points = gridToPoints(currentGrid, s, 2);
+    missions.splice(missions.indexOf(mission) + 1, 0, m2);
+    renderMissionSelect();
+    toast(`Созданы 2 миссии: «${mission.name}» и «${m2.name}». Каждую экспортируйте в KMZ отдельно.`);
+  }
   renderTerrainInputs();
   selected = -1;
   setDrawMode(false);
   changed();
 });
+
+/* ---------- Flurstücke BW: выбор участков и проверка соседей ---------- */
+const parcelLayer = L.layerGroup().addTo(map);     // выбранные Flurstücke (настоящая граница)
+const affectedLayer = L.layerGroup().addTo(map);   // соседи, которые задевает съёмка
+let clickedLayer = null;                           // подсветка участка под кликом
+let neighbour = { key: '', status: 'idle', list: [], msg: '' };
+let neighbourTimer = null;
+let flstAttribution = false;
+
+// Короткое сообщение внизу карты (исчезает само)
+function toast(msg) {
+  let el = $('toast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'toast';
+    map.getContainer().appendChild(el);
+  }
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove('show'), 5000);
+}
+
+// [lng, lat]-кольца Flurstück → [lat, lng] для Leaflet
+const parcelLatLngs = (p) => p.coords.map(poly => poly.map(r => r.map(([lng, lat]) => [lat, lng])));
+
+// Клик по карте со слоем Flurstücke: найти участок и показать окно с кнопками
+async function openParcelPopup(latlng) {
+  const popup = L.popup({ maxWidth: 240 }).setLatLng(latlng).setContent('Загрузка Flurstück…').openOn(map);
+  let p;
+  try {
+    p = await parcelAt(latlng);
+  } catch (e) {
+    popup.setContent(xmlEscape(e.message));
+    return;
+  }
+  if (!p) { popup.setContent('Здесь нет Flurstück.'); return; }
+
+  if (clickedLayer) clickedLayer.remove();
+  clickedLayer = L.polygon(parcelLatLngs(p), { color: '#ffd400', weight: 3, fillOpacity: 0.15, interactive: false }).addTo(map);
+  popup.on('remove', () => { if (clickedLayer) { clickedLayer.remove(); clickedLayer = null; } });
+
+  const s = mission.survey;
+  const isOwn = s.parcels.some(q => q.id === p.id);
+  const box = document.createElement('div');
+  box.className = 'flst-popup';
+  box.innerHTML = `<b>Flurstück ${xmlEscape(p.label)}</b><br>
+    ${p.area ? p.area.toLocaleString('de-DE') + ' м²' : ''}`;
+  const button = (text, cls, fn) => {
+    const b = document.createElement('button');
+    b.className = 'btn small ' + cls;
+    b.textContent = text;
+    b.addEventListener('click', () => { map.closePopup(popup); fn(); });
+    box.appendChild(b);
+  };
+  button('Использовать как участок съёмки', 'primary', () => setParcels([p]));
+  if (s.parcels.length && !isOwn) button('Добавить к участку (' + s.parcels.map(q => q.label).join(' + ') + ')', '', () => setParcels(s.parcels.concat([p])));
+  if (isOwn) button('Убрать из участка', 'danger', () => setParcels(s.parcels.filter(q => q.id !== p.id)));
+  if ($('add-mode').checked) button('Поставить точку миссии здесь', '', () => addPointAt(latlng));
+  popup.setContent(box);
+}
+
+// Новый набор Flurstücke → контур участка съёмки
+function setParcels(list) {
+  const s = mission.survey;
+  if (s.polygon.length && !s.parcels.length && list.length &&
+      !confirm('Заменить нарисованный участок контуром Flurstück?')) return;
+  list = list.filter((p, i) => list.findIndex(q => q.id === p.id) === i);   // без повторов
+  s.parcels = list.map(p => ({ id: p.id, label: p.label, area: p.area, coords: p.coords }));
+  rebuildParcelPolygon();
+  if (s.parcels.length) {
+    s.angle = longestEdgeAngle(s.polygon, mission.crs);   // галсы вдоль длинной стороны
+    renderSurveyInputs();
+    $('survey-box').open = true;
+  }
+  setDrawMode(false);
+  changed();
+}
+
+// Пересчитать полигон съёмки из Flurstücke и запаса
+function rebuildParcelPolygon() {
+  const s = mission.survey;
+  if (!s.parcels.length) { s.polygon = []; return; }
+  try {
+    const r = parcelsToPolygon(s.parcels, s.parcelBuffer);
+    s.polygon = r.polygon;
+    s.parcelsJoined = r.joined;
+  } catch (e) {
+    alert('Не удалось построить контур: ' + e.message);
+  }
+}
+
+$('btn-flst-clear').addEventListener('click', () => {
+  mission.survey.parcels = [];
+  mission.survey.polygon = [];
+  changed();
+});
+
+// Выбранные Flurstücke и блок в панели
+function drawParcelLayers() {
+  const s = mission.survey;
+  parcelLayer.clearLayers();
+  s.parcels.forEach(p => {
+    L.polygon(parcelLatLngs(p), { color: '#ff8c00', weight: 2.5, dashArray: '6 4', fill: false, interactive: false })
+      .bindTooltip(p.label, { permanent: true, direction: 'center', className: 'flst-label' })
+      .addTo(parcelLayer);
+  });
+  $('flst-box').hidden = !s.parcels.length;
+  if (s.parcels.length) {
+    const total = s.parcels.reduce((a, p) => a + (p.area || 0), 0);
+    $('flst-selected').innerHTML = `<div class="flst-list">Flurstücke:
+      ${s.parcels.map(p => `<span class="flst-chip">${xmlEscape(p.label)}</span>`).join('')}
+      · ${total.toLocaleString('de-DE')} м²</div>` +
+      (s.parcelsJoined === false
+        ? '<div class="warning">Участки не соприкасаются — взята общая выпуклая оболочка.</div>' : '') +
+      '<p class="hint">Оранжевый пунктир — граница Flurstück, сплошной контур — участок съёмки с запасом.</p>';
+  }
+  // Подпись LGL нужна, пока на карте их данные
+  const need = s.parcels.length > 0;
+  if (need !== flstAttribution) {
+    map.attributionControl[need ? 'addAttribution' : 'removeAttribution'](FLST.ATTRIBUTION);
+    flstAttribution = need;
+  }
+}
+
+// Проверка соседей — с задержкой, чтобы не спрашивать сервер при каждом движении
+function scheduleNeighbourCheck() {
+  const s = mission.survey;
+  if (!s.parcels.length || !currentGrid) {
+    neighbour = { key: '', status: 'idle', list: [], msg: '' };
+    affectedLayer.clearLayers();
+    return;
+  }
+  const key = JSON.stringify([s.parcels.map(p => p.id), s.polygon, currentGrid.lines]);
+  if (key === neighbour.key) return;
+  neighbour = { key: key, status: 'loading', list: [], msg: '' };
+  affectedLayer.clearLayers();
+  clearTimeout(neighbourTimer);
+  neighbourTimer = setTimeout(async () => {
+    const route = currentGrid.photos.map(ph => [ph.lat, ph.lng]);
+    try {
+      const list = await findAffectedParcels(s.polygon, route, s.parcels.map(p => p.id));
+      if (neighbour.key !== key) return;   // за это время участок изменился
+      neighbour = { key: key, status: 'done', list: list, msg: '' };
+    } catch (e) {
+      if (neighbour.key !== key) return;
+      neighbour = { key: key, status: 'error', list: [], msg: e.message };
+    }
+    drawAffected();
+    renderNeighbourWarning();
+  }, 700);
+}
+
+function drawAffected() {
+  affectedLayer.clearLayers();
+  neighbour.list.forEach(p => {
+    L.polygon(parcelLatLngs(p), { color: '#ff3b30', weight: 2, fillOpacity: 0.25, interactive: false })
+      .bindTooltip(p.label, { permanent: true, direction: 'center', className: 'flst-label bad' })
+      .addTo(affectedLayer);
+  });
+}
+
+function renderNeighbourWarning() {
+  const el = $('flst-warn');
+  if (!el) return;
+  if (neighbour.status === 'loading') {
+    el.innerHTML = '<p class="hint">Проверяю соседние Flurstücke…</p>';
+  } else if (neighbour.status === 'error') {
+    el.innerHTML = `<div class="warning">Соседей проверить не удалось: ${xmlEscape(neighbour.msg)}</div>`;
+  } else if (neighbour.status === 'done' && neighbour.list.length) {
+    el.innerHTML = `<div class="warning">Съёмка заходит на соседние Flurstücke (${neighbour.list.length}):
+      <div class="flst-list">${neighbour.list.map(p =>
+        `<span class="flst-chip bad">${xmlEscape(p.label)}</span>`).join('')}</div>
+      Нужно согласие владельцев на пролёт, либо уменьшите запас. Участки отмечены на карте красным.</div>`;
+  } else if (neighbour.status === 'done') {
+    el.innerHTML = '<p class="hint">✓ Соседние Flurstücke не задеты.</p>';
+  } else {
+    el.innerHTML = '';
+  }
+}
 
 /* ---------- Учёт рельефа ---------- */
 let homeMode = false;      // режим «указать точку взлёта»
