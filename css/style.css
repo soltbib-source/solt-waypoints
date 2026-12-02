@@ -207,3 +207,6 @@ code { background: var(--bg); padding: 1px 4px; border-radius: 4px; font-size: 1
 .flst-chip.ok { background: #34c759; }
 .flst-chip a { color: #fff; text-decoration: none; margin-left: 3px; }
 .flst-label.ok { background: rgba(52,199,89,.85); }
+
+/* Скрытые поля (атрибут hidden) не показывать, даже если у них display: flex */
+[hidden] { display: none !important; }
