@@ -324,6 +324,7 @@ function renderDefaults() {
   $('def-pathMode').value = mission.pathMode;
   $('def-finishAction').value = mission.finishAction;
   $('def-rcLostAction').value = mission.rcLostAction;
+  $('def-photoInterval').value = mission.photoInterval;
 }
 
 DEF_NUM.forEach(k => $('def-' + k).addEventListener('change', (ev) => {
@@ -339,6 +340,12 @@ DEF_SEL.forEach(k => $('def-' + k).addEventListener('change', (ev) => {
 $('def-pathMode').addEventListener('change', (ev) => { mission.pathMode = ev.target.value; changed(); });
 $('def-finishAction').addEventListener('change', (ev) => { mission.finishAction = ev.target.value; changed(); });
 $('def-rcLostAction').addEventListener('change', (ev) => { mission.rcLostAction = ev.target.value; changed(); });
+$('def-photoInterval').addEventListener('change', (ev) => {
+  const v = parseFloat(ev.target.value.replace(',', '.'));
+  if (isFinite(v)) mission.photoInterval = clamp(v, LIMITS.photoInterval);
+  ev.target.value = mission.photoInterval;
+  changed();
+});
 
 /* ---------- Миссии (список, создание, удаление) ---------- */
 // Список проектов (без пустого), по алфавиту
@@ -482,7 +489,7 @@ function drawSurveyLayers() {
   gridLayer.clearLayers();
   drawParcelLayers();
   currentZone = getZone();
-  currentGrid = buildSurvey(s, mission.crs, currentZone);
+  currentGrid = buildSurvey(s, mission.crs, currentZone, mission.terrain.home);
   scheduleNeighbourCheck();
   if (!currentGrid) return;
   currentGrid.lines.forEach(l =>
@@ -531,6 +538,7 @@ function renderSurveyResult() {
 
   // Время и длину считаем так же, как для обычной миссии
   const tmp = newMission();
+  tmp.photoInterval = mission.photoInterval;
   tmp.points = gridToPoints(g, mission.survey);
   const st = routeStats(tmp);
   const i = g.info;
@@ -540,6 +548,7 @@ function renderSurveyResult() {
     return routeStats(tmp).time;
   });
   const split = i.passes > 1 && mission.survey.splitPasses;
+  if (i.orbit) { renderOrbitResult(box, g, st, passTimes, split); return; }
   const area = i.area >= 10000 ? (i.area / 10000).toFixed(2) + ' га' : Math.round(i.area) + ' м²';
 
   let html = `<div class="stats" style="margin-top:10px">
@@ -588,6 +597,39 @@ function renderSurveyResult() {
   renderNeighbourWarning();
 }
 
+// Итоги облёта вокруг объекта
+function renderOrbitResult(box, g, st, passTimes, split) {
+  const i = g.info, s = mission.survey;
+  let html = `<div class="stats" style="margin-top:10px">
+      <div><b>${i.radius.toFixed(0)} м</b><span>радиус круга</span></div>
+      <div><b>${i.photos}</b><span>снимков</span></div>
+      <div><b>${i.passes}</b><span>кругов</span></div>
+      <div><b>≈ ${formatTime(st.time)}</b><span>время, мин</span></div>
+    </div>
+    <p class="hint">Объект: до ${i.objRadius.toFixed(0)} м от центра · маршрут ${formatDist(st.distance)} ·
+      между снимками ${(2 * Math.PI * i.radius / s.orbitPhotos).toFixed(1)} м (${(360 / s.orbitPhotos).toFixed(0)}°)</p>
+    <p class="hint">${i.perPass.map((p, k) =>
+      `Круг ${k + 1}: высота ${p.height} м, камера ${p.gimbal}°, GSD ≈ ${(p.gsd * 100).toFixed(2)} см, ≈ ${formatTime(passTimes[k])} мин`
+    ).join('<br>')}<br>Камера всё время смотрит на центр объекта.</p>`;
+  html += '<div id="flst-warn"></div>';
+
+  const warn = [];
+  const maxH = Math.max(...i.perPass.map(p => p.height));
+  if (maxH > EU_MAX_HEIGHT) warn.push(`Высота больше ${EU_MAX_HEIGHT} м (предел категории Open).`);
+  if (i.tooClose) warn.push('Радиус круга почти равен размеру объекта — дрон пролетит над краем крыши. Увеличьте радиус.');
+  if (i.tooWide) warn.push('Объект не помещается в кадр целиком — увеличьте радиус.');
+  if (i.outside) warn.push(`${i.outside} снимков — над чужими участками. Нужно согласие соседей ` +
+    '(LuftVO § 21h, жилые участки) или уменьшите радиус.');
+  html += homeWarning();
+  const maxTime = split ? Math.max(...passTimes) : st.time;
+  if (maxTime > 20 * 60) warn.push('Дольше 20 минут — может не хватить одного аккумулятора.');
+  html += '<p class="hint">⚠️ Круг низкий: перед полётом проверьте деревья, провода, антенны и краны на круге — ' +
+    'в миссии датчики препятствий могут не тормозить. Первый облёт — с запасом по радиусу.</p>';
+  html += warn.map(w => `<div class="warning">${w}</div>`).join('');
+  box.innerHTML = html;
+  renderNeighbourWarning();
+}
+
 // Поля параметров съёмки
 const SV_LIMITS = {
   height: LIMITS.height,
@@ -598,8 +640,13 @@ const SV_LIMITS = {
   speed: LIMITS.speed,
   tilt: { min: -85, max: -30 },
   boundaryInset: { min: 0, max: 20 },
-  parcelBuffer: { min: 0, max: 100 }
+  parcelBuffer: { min: 0, max: 100 },
+  objHeight: { min: 1, max: 100 },
+  orbitRadius: { min: 0, max: 200 },
+  orbitRings: { min: 1, max: 3 },
+  orbitPhotos: { min: 8, max: 72 }
 };
+const SV_INTEGER = ['orbitRings', 'orbitPhotos'];
 
 // Список типов съёмки
 Object.entries(SURVEY_PATTERNS).forEach(([k, name]) => $('sv-pattern').add(new Option(name, k)));
@@ -612,7 +659,10 @@ const PATTERN_HINTS = {
   nadir_oblique: 'Сначала проход камерой вниз — чистое ортофото и рельеф. Затем наклонный проход под 90° — ' +
     'боковые виды с 2 сторон. Хорошо для откосов, отвалов, невысоких построек.',
   full3d: 'Камера вниз + два наклонных прохода крест-накрест: чистое ортофото и все 4 стороны объектов. ' +
-    'Лучшее качество 3D, но 3 прохода — обычно 3 аккумулятора.'
+    'Лучшее качество 3D, но 3 прохода — обычно 3 аккумулятора.',
+  orbit: 'Обведите контур дома (4–6 кликов) или выберите Flurstück. Дрон летит кругами вокруг объекта, ' +
+    'каждый круг выше, камера всё время смотрит на центр. Хорошо для крыш (PV), фасадов, отдельных зданий. ' +
+    'Для точной привязки добавьте Passpunkte вокруг дома или отдельный облёт «Ортофото».'
 };
 
 function renderSurveyInputs() {
@@ -620,8 +670,11 @@ function renderSurveyInputs() {
   Object.keys(SV_LIMITS).forEach(k => { $('sv-' + k).value = s[k]; });
   $('sv-pattern').value = s.pattern;
   $('sv-splitPasses').checked = s.splitPasses;
+  const orbit = s.pattern === 'orbit';
   $('tilt-field').hidden = !patternHasTilt(s.pattern);
-  $('split-field').hidden = s.pattern === 'single';
+  $('split-field').hidden = s.pattern === 'single' || (orbit && s.orbitRings < 2);
+  document.querySelectorAll('.grid-only').forEach(el => { el.hidden = orbit; });
+  document.querySelectorAll('.orbit-only').forEach(el => { el.hidden = !orbit; });
   $('pattern-hint').textContent = PATTERN_HINTS[s.pattern] || '';
 }
 
@@ -644,9 +697,10 @@ function applySurveyPreset() {
 
 Object.keys(SV_LIMITS).forEach(k => $('sv-' + k).addEventListener('change', (ev) => {
   const v = parseNum(ev.target.value);
-  if (isFinite(v)) mission.survey[k] = clamp(v, SV_LIMITS[k]);
+  if (isFinite(v)) mission.survey[k] = clamp(SV_INTEGER.includes(k) ? Math.round(v) : v, SV_LIMITS[k]);
   ev.target.value = mission.survey[k];
   if (k === 'parcelBuffer') rebuildParcelPolygon();
+  if (k === 'orbitRings') renderSurveyInputs();
   changed();
 }));
 

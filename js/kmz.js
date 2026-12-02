@@ -102,13 +102,25 @@ function turnXml(m, e) {
 }
 
 /*
-  Действия в точке: поворот камеры, затем зависание и/или фото.
-  counter — сквозная нумерация действий по всей миссии (как в образце).
+  Действия в точке (по очереди):
+    поворот камеры — только если наклон изменился (или первая точка);
+    зависание pre  — дрон останавливается (DJI Fly на Mini сам не ждёт камеру!);
+    фото;
+    зависание post — снимок делается на месте, а камера успевает освободиться
+                     до следующей точки (см. photoPlan в mission.js).
+  plan — { gimbal, pre, post } для этой точки. counter — сквозная нумерация действий.
+  Возвращает '' если действий нет.
 */
-function actionGroupXml(e, index, counter) {
+function actionGroupXml(e, index, plan, counter) {
   const actions = [];
+  const hover = (sec) => `
+            <wpml:actionActuatorFunc>hover</wpml:actionActuatorFunc>
+            <wpml:actionActuatorFuncParam>
+              <wpml:hoverTime>${num(sec, 1)}</wpml:hoverTime>
+            </wpml:actionActuatorFuncParam>`;
 
-  actions.push(`
+  if (plan.gimbal) {
+    actions.push(`
             <wpml:actionActuatorFunc>gimbalRotate</wpml:actionActuatorFunc>
             <wpml:actionActuatorFuncParam>
               <wpml:gimbalHeadingYawBase>aircraft</wpml:gimbalHeadingYawBase>
@@ -123,34 +135,30 @@ function actionGroupXml(e, index, counter) {
               <wpml:gimbalRotateTime>0</wpml:gimbalRotateTime>
               <wpml:payloadPositionIndex>0</wpml:payloadPositionIndex>
             </wpml:actionActuatorFuncParam>`);
-
-  // В образце нет зависания и фото — эти действия сделаны по спецификации DJI WPML
-  if (e.action === 'hover' || e.action === 'hover_photo') {
-    actions.push(`
-            <wpml:actionActuatorFunc>hover</wpml:actionActuatorFunc>
-            <wpml:actionActuatorFuncParam>
-              <wpml:hoverTime>${num(e.hoverTime, 1)}</wpml:hoverTime>
-            </wpml:actionActuatorFuncParam>`);
   }
 
-  if (e.action === 'photo' || e.action === 'hover_photo') {
+  // В образце нет зависания и фото — эти действия сделаны по спецификации DJI WPML
+  if (plan.pre > 0) actions.push(hover(plan.pre));
+
+  if (hasPhoto(e)) {
     actions.push(`
             <wpml:actionActuatorFunc>takePhoto</wpml:actionActuatorFunc>
             <wpml:actionActuatorFuncParam>
               <wpml:payloadPositionIndex>0</wpml:payloadPositionIndex>
               <wpml:useGlobalPayloadLensIndex>0</wpml:useGlobalPayloadLensIndex>
             </wpml:actionActuatorFuncParam>`);
+    if (plan.post > 0) actions.push(hover(plan.post));
   }
+  if (!actions.length) return '';
 
   const body = actions.map(a => `
           <wpml:action>
             <wpml:actionId>${counter.next++}</wpml:actionId>${a}
           </wpml:action>`).join('');
 
-  // Несколько действий выполняются по очереди (sequence): сначала камера, потом фото
   return `
         <wpml:actionGroup>
-          <wpml:actionGroupId>${index + 1}</wpml:actionGroupId>
+          <wpml:actionGroupId>${counter.group++}</wpml:actionGroupId>
           <wpml:actionGroupStartIndex>${index}</wpml:actionGroupStartIndex>
           <wpml:actionGroupEndIndex>${index}</wpml:actionGroupEndIndex>
           <wpml:actionGroupMode>${actions.length > 1 ? 'sequence' : 'parallel'}</wpml:actionGroupMode>
@@ -178,7 +186,8 @@ function templateXml(m) {
 function waylinesXml(m) {
   const stats = routeStats(m);
   const pts = m.points.map(p => effectivePoint(m, p));
-  const counter = { next: 1 };
+  const plan = photoPlan(m, pts);
+  const counter = { next: 1, group: 1 };
   const placemarks = pts.map((e, i) => `
       <Placemark>
         <Point>
@@ -187,7 +196,7 @@ function waylinesXml(m) {
         <wpml:index>${i}</wpml:index>
         <wpml:executeHeight>${num(e.height, 1)}</wpml:executeHeight>
         <wpml:waypointSpeed>${num(e.speed, 1)}</wpml:waypointSpeed>${headingXml(pts, i)}${turnXml(m, e)}
-        <wpml:useStraightLine>${m.pathMode === 'smooth' ? 0 : 1}</wpml:useStraightLine>${actionGroupXml(e, i, counter)}
+        <wpml:useStraightLine>${m.pathMode === 'smooth' ? 0 : 1}</wpml:useStraightLine>${actionGroupXml(e, i, plan[i], counter)}
       </Placemark>`).join('');
 
   return `<?xml version="1.0" encoding="UTF-8"?>

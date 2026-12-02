@@ -9,12 +9,23 @@ const LIMITS = {
   speed:     { min: 1,   max: 15  }, // м/с
   gimbal:    { min: -90, max: 55  }, // градусы, -90 = камера вниз (диапазон Mini 5 Pro по DJI)
   heading:   { min: 0,   max: 359 }, // градусы, 0 = север, по часовой
-  hoverTime: { min: 1,   max: 60  }  // сек
+  hoverTime: { min: 1,   max: 60  }, // сек
+  photoInterval: { min: 1, max: 20 } // сек, как часто камера может снимать
 };
 
 const EU_MAX_HEIGHT = 120;      // м, категория Open
 const STOP_TIME_PER_POINT = 2;  // сек на торможение/разгон в каждой точке (оценка)
-const PHOTO_TIME = 1;           // сек на снимок (оценка)
+
+/*
+  Остановка для снимка. DJI Fly на Mini не ждёт камеру: дрон пролетает точку,
+  а снимок делается, когда камера освободится (проверено на полёте «Park», 02.12.2026:
+  в режиме 50 МП камера снимала только раз в 5 с, снимки отставали на десятки метров).
+  Поэтому в каждой точке с фото: зависание (дрон останавливается) → фото → зависание.
+*/
+const PHOTO_SETTLE = 1;      // сек зависания перед снимком — дрон останавливается и успокаивается
+const GIMBAL_SETTLE = 2;     // сек перед снимком, если камера меняет наклон
+const PHOTO_HOLD_MIN = 1;    // сек зависания после снимка (минимум)
+const PHOTO_INTERVAL = 5;    // сек между снимками по умолчанию: 50 МП у Mini 5 Pro (по снимкам «Park»)
 
 // Названия действий для интерфейса
 const ACTION_NAMES = {
@@ -47,6 +58,7 @@ function newMission(name) {
       action: 'photo',
       hoverTime: 3
     },
+    photoInterval: PHOTO_INTERVAL, // сек — камера не снимает чаще (50 МП ≈ 5 с)
     crs: 'EPSG:25832',       // система координат для ввода/вывода (UTM 32N)
     pathMode: 'straight',    // 'straight' = прямые отрезки с остановкой в точках, 'smooth' = плавная кривая
     finishAction: 'goHome',  // что делать после последней точки
@@ -104,25 +116,67 @@ function distance2D(a, b) {
   return 2 * R * Math.asin(Math.sqrt(h));
 }
 
+const hasPhoto = (e) => e.action === 'photo' || e.action === 'hover_photo';
+const hasHover = (e) => e.action === 'hover' || e.action === 'hover_photo';
+
+// Время перелёта от точки i к точке i+1, сек (с торможением и разгоном)
+function legTime(pts, i) {
+  const e = pts[i], n = pts[i + 1];
+  return Math.hypot(distance2D(e, n), n.height - e.height) / e.speed + STOP_TIME_PER_POINT;
+}
+
+/*
+  План остановок в каждой точке: { gimbal, pre, post }
+  gimbal — нужно ли повернуть камеру (наклон изменился или это первая точка);
+  pre    — зависание до снимка (или просто зависание), сек;
+  post   — зависание после снимка, сек: столько, чтобы до следующего снимка
+           прошло не меньше m.photoInterval (камера успела освободиться).
+*/
+function photoPlan(m, pts) {
+  const interval = m.photoInterval || PHOTO_INTERVAL;
+  let prevGimbal = null;
+  const plan = pts.map(e => {
+    const gimbal = prevGimbal === null || Math.abs(e.gimbal - prevGimbal) > 0.5;
+    prevGimbal = e.gimbal;
+    let pre = 0;
+    if (hasPhoto(e)) pre = gimbal ? GIMBAL_SETTLE : PHOTO_SETTLE;
+    if (hasHover(e)) pre = Math.max(pre, e.hoverTime);
+    return { gimbal: gimbal, pre: pre, post: 0 };
+  });
+  pts.forEach((e, i) => {
+    if (!hasPhoto(e)) return;
+    // Время до следующего снимка без нашей паузы после фото
+    let t = 0, j = i;
+    while (j + 1 < pts.length) {
+      t += legTime(pts, j);
+      j++;
+      t += plan[j].pre;
+      if (hasPhoto(pts[j])) break;
+    }
+    const next = j > i && hasPhoto(pts[j]);
+    plan[i].post = next ? Math.max(PHOTO_HOLD_MIN, Math.ceil((interval - t) * 2) / 2) : PHOTO_HOLD_MIN;
+  });
+  return plan;
+}
+
 // Длина маршрута и примерное время полёта (без взлёта и возврата домой)
 function routeStats(m) {
   const pts = m.points.map(p => effectivePoint(m, p));
+  const plan = photoPlan(m, pts);
   let dist = 0, time = 0, maxHeight = 0, photos = 0;
 
   for (let i = 0; i < pts.length; i++) {
     const e = pts[i];
     maxHeight = Math.max(maxHeight, e.height);
-    time += STOP_TIME_PER_POINT;
-    if (e.action === 'hover' || e.action === 'hover_photo') time += e.hoverTime;
-    if (e.action === 'photo' || e.action === 'hover_photo') { time += PHOTO_TIME; photos++; }
+    time += plan[i].pre + plan[i].post;
+    if (hasPhoto(e)) photos++;
 
     if (i < pts.length - 1) {
       const n = pts[i + 1];
       // 3D-расстояние: по горизонтали и по высоте
-      const d = Math.hypot(distance2D(e, n), n.height - e.height);
-      dist += d;
+      dist += Math.hypot(distance2D(e, n), n.height - e.height);
       // Скорость участка = скорость начальной точки (так в DJI WPML)
-      time += d / e.speed;
+      time += legTime(pts, i);
     }
   }
   return { count: pts.length, distance: dist, time: time, maxHeight: maxHeight, photos: photos };
@@ -141,6 +195,7 @@ function normalizeMission(raw) {
   if (raw.created) m.created = raw.created;
   if (raw.updated) m.updated = raw.updated;
   Object.assign(m.defaults, raw.defaults || {});
+  if (isFinite(raw.photoInterval)) m.photoInterval = clamp(+raw.photoInterval, LIMITS.photoInterval);
   if (raw.crs) m.crs = raw.crs;
   if (raw.pathMode) m.pathMode = raw.pathMode;
   if (raw.finishAction) m.finishAction = raw.finishAction;

@@ -30,7 +30,8 @@ const SURVEY_PATTERNS = {
   cross:   'Крест — рельеф, DGM, объёмы (2 сетки, камера вниз)',
   oblique: '3D-модель — здания, откосы (2 сетки, камера наклонена)',
   nadir_oblique: 'Ортофото + 3D — 2 прохода: вниз и наклон',
-  full3d:  'Полное 3D — 3 прохода: вниз и 2 наклона крест-накрест'
+  full3d:  'Полное 3D — 3 прохода: вниз и 2 наклона крест-накрест',
+  orbit:   'Облёт вокруг объекта — дом, крыша (круги, камера на центр)'
 };
 
 // Проходы каждого типа: поворот галсов относительно «Направления галсов» (°)
@@ -40,7 +41,8 @@ const SURVEY_PASSES = {
   cross:   [{ turn: 0, tilted: false }, { turn: 90, tilted: false }],
   oblique: [{ turn: 0, tilted: true }, { turn: 90, tilted: true }],
   nadir_oblique: [{ turn: 0, tilted: false }, { turn: 90, tilted: true }],
-  full3d:  [{ turn: 0, tilted: false }, { turn: 90, tilted: true }, { turn: 0, tilted: true }]
+  full3d:  [{ turn: 0, tilted: false }, { turn: 90, tilted: true }, { turn: 0, tilted: true }],
+  orbit:   []   // облёт считается отдельно (buildOrbit), наклон камеры — автоматически
 };
 
 // Есть ли в типе съёмки наклонная камера
@@ -52,11 +54,13 @@ const patternHasTilt = (pattern) => (SURVEY_PASSES[pattern] || []).some(p => p.t
 // 60 м — GSD около 1 см/пикс, безопасно ниже 120 м;
 // наклон 65° от горизонта — обычный выбор для 3D (диапазон 60–70°).
 const SURVEY_PRESETS = {
-  single:  { height: 60, overlapFront: 80, overlapSide: 70, tilt: -65, speed: 5 },
-  cross:   { height: 60, overlapFront: 80, overlapSide: 70, tilt: -65, speed: 5 },
-  oblique: { height: 60, overlapFront: 80, overlapSide: 75, tilt: -65, speed: 5 },
-  nadir_oblique: { height: 60, overlapFront: 80, overlapSide: 75, tilt: -65, speed: 5 },
-  full3d:  { height: 60, overlapFront: 80, overlapSide: 75, tilt: -65, speed: 5 }
+  single:  { height: 60, overlapFront: 80, overlapSide: 70, tilt: -65, speed: 5, splitPasses: true },
+  cross:   { height: 60, overlapFront: 80, overlapSide: 70, tilt: -65, speed: 5, splitPasses: true },
+  oblique: { height: 60, overlapFront: 80, overlapSide: 75, tilt: -65, speed: 5, splitPasses: true },
+  nadir_oblique: { height: 60, overlapFront: 80, overlapSide: 75, tilt: -65, speed: 5, splitPasses: true },
+  full3d:  { height: 60, overlapFront: 80, overlapSide: 75, tilt: -65, speed: 5, splitPasses: true },
+  // Облёт: 2 круга, 24 снимка на круг (через 15°), радиус — автоматически, медленнее
+  orbit:   { orbitRings: 2, orbitPhotos: 24, orbitRadius: 0, speed: 3, splitPasses: false }
 };
 
 // Параметры съёмки по умолчанию
@@ -76,7 +80,12 @@ function newSurvey() {
     boundaryInset: 2,   // м, отступ галсов от границы (запас на точность GPS)
     consented: [],      // соседние Flurstücke, владельцы которых дали согласие
     parcels: [],        // выбранные Flurstücke: [{ id, label, area, coords }]
-    parcelBuffer: 10    // м, запас вокруг Flurstücke
+    parcelBuffer: 10,   // м, запас вокруг Flurstücke
+    // Облёт вокруг объекта (pattern = 'orbit'); полигон — контур дома
+    objHeight: 10,      // м, высота объекта (конёк) над точкой взлёта
+    orbitRadius: 0,     // м, радиус круга; 0 = автоматически
+    orbitRings: 2,      // кругов (каждый следующий выше)
+    orbitPhotos: 24     // снимков на круг
   };
 }
 
@@ -274,7 +283,8 @@ function intersectIntervals(A, B) {
       home: [lat, lng] точки взлёта или null, back: true — после миссии возврат домой },
     кольца — [[lat, lng], ...].
 */
-function buildSurvey(s, crs, zone) {
+function buildSurvey(s, crs, zone, home) {
+  if (s.pattern === 'orbit') return buildOrbit(s, crs, zone, home);
   const passes = SURVEY_PASSES[s.pattern] || SURVEY_PASSES.single;
   // Наклонная камера смотрит вперёд: центр снимка на h / tan(наклона) впереди дрона.
   // Удлиняем такие галсы на это расстояние, чтобы края участка тоже попали в кадр.
@@ -518,7 +528,7 @@ function gridToPoints(grid, s, pass) {
     .map((ph, i) => {
       const p = newPoint(ph.lat, ph.lng);
       p.name = (ph.photo === false ? 'P' : 'F') + (i + 1);   // P — точка обхода, без снимка
-      p.height = s.height;
+      p.height = ph.height !== undefined ? ph.height : s.height;
       p.speed = s.speed;
       p.gimbal = ph.gimbal;
       p.headingMode = 'fixed';
@@ -526,4 +536,105 @@ function gridToPoints(grid, s, pass) {
       p.action = ph.photo === false ? 'none' : 'photo';
       return p;
     });
+}
+
+/* ---------- Облёт вокруг объекта (орбита) ---------- */
+const ORBIT_CLEARANCE = 10;  // м, автоматический радиус = размер объекта + этот запас
+const ORBIT_STEP = 10;       // м, круг k летит на высоте объекта + k × 10 м
+const ORBIT_AIM = 0.6;       // камера смотрит на 60 % высоты объекта (верх стен и крыша)
+
+/*
+  Круги вокруг объекта. Полигон — контур объекта (например, дома).
+  Центр круга — центр полигона, радиус — до самой дальней вершины + запас.
+  Каждый круг — отдельный проход (pass), выше предыдущего; камера всегда смотрит на центр,
+  наклон рассчитывается так, чтобы объект был в середине кадра.
+  zone — разрешённая зона (только для проверки: круг не обрезается), home — [lat, lng] взлёта или null.
+*/
+function buildOrbit(s, crs, zone, home) {
+  if (!s.polygon || s.polygon.length < 3) return null;
+  const mc = metricCrs(crs, s.polygon[0][1]);
+  const toXY = ([lat, lng]) => proj4('EPSG:4326', mc, [lng, lat]);
+  const toLL = (x, y) => { const [lng, lat] = proj4(mc, 'EPSG:4326', [x, y]); return [lat, lng]; };
+  // Координаты относительно первой вершины — иначе большие числа UTM теряют точность
+  const o = toXY(s.polygon[0]);
+  const xy = s.polygon.map(q => { const [x, y] = toXY(q); return [x - o[0], y - o[1]]; });
+
+  // Центр тяжести полигона (если площадь ~0 — среднее вершин)
+  let A = 0, cx = 0, cy = 0;
+  for (let i = 0; i < xy.length; i++) {
+    const [x1, y1] = xy[i], [x2, y2] = xy[(i + 1) % xy.length];
+    const f = x1 * y2 - x2 * y1;
+    A += f; cx += (x1 + x2) * f; cy += (y1 + y2) * f;
+  }
+  if (Math.abs(A) > 1e-6) { cx /= 3 * A; cy /= 3 * A; }
+  else { cx = xy.reduce((a, q) => a + q[0], 0) / xy.length; cy = xy.reduce((a, q) => a + q[1], 0) / xy.length; }
+
+  const rObj = Math.max(...xy.map(([x, y]) => Math.hypot(x - cx, y - cy)));
+  cx += o[0]; cy += o[1];   // обратно в UTM
+  const R = s.orbitRadius > 0 ? s.orbitRadius : Math.ceil(rObj + ORBIT_CLEARANCE);
+  const aim = s.objHeight * ORBIT_AIM;
+  const N = Math.round(s.orbitPhotos);
+
+  // Начинаем круг со стороны точки взлёта (если она известна)
+  let az0 = 0;
+  if (home) {
+    const h = toXY(home);
+    if (Math.hypot(h[0] - cx, h[1] - cy) > 1) az0 = Math.atan2(h[0] - cx, h[1] - cy) * 180 / Math.PI;
+  }
+
+  // Ширина кадра по горизонтали: угол из диагонального FOV и формата 4:3
+  const halfH = Math.atan(Math.tan(CAMERA.fovDiag / 2 * Math.PI / 180) * 0.8);
+
+  const photos = [], lines = [], perPass = [];
+  for (let k = 1; k <= Math.round(s.orbitRings); k++) {
+    const H = Math.round((s.objHeight + ORBIT_STEP * k) * 10) / 10;
+    const pitch = Math.max(-85, Math.min(-10, -Math.round(Math.atan2(H - aim, R) * 180 / Math.PI)));
+    const dist = Math.hypot(R, H - aim);    // от камеры до центра объекта
+    const ring = [];
+    for (let j = 0; j < N; j++) {
+      const az = az0 + 360 * j / N;          // по часовой стрелке
+      const a = az * Math.PI / 180;
+      const [lat, lng] = toLL(cx + R * Math.sin(a), cy + R * Math.cos(a));
+      ring.push([lat, lng]);
+      photos.push({ lat: lat, lng: lng, heading: ((az + 180) % 360 + 360) % 360,
+        pass: k, gimbal: pitch, height: H });
+    }
+    lines.push(ring.concat([ring[0]]));
+    perPass.push({ height: H, gimbal: pitch, gsd: gsdAt(dist), photos: N,
+      frameWidth: 2 * dist * Math.tan(halfH) });
+  }
+
+  // Сколько снимков вне разрешённой зоны (над чужими участками)
+  let outside = 0;
+  if (zone) {
+    const outer = zone.outer.map(r => r.map(toXY));
+    outside = photos.filter(ph => !pointInZone(toXY([ph.lat, ph.lng]), outer)).length;
+  }
+
+  return {
+    lines: lines,
+    photos: photos,
+    info: {
+      orbit: true,
+      area: polygonArea(xy),
+      gsd: perPass[0].gsd,
+      center: toLL(cx, cy),
+      radius: R,
+      objRadius: rObj,
+      tooClose: R < rObj + 5,                               // круг почти над объектом
+      tooWide: perPass.some(p => 2 * rObj > 0.9 * p.frameWidth),  // объект не помещается в кадр
+      perPass: perPass,
+      passes: perPass.length,
+      photosPerPass: perPass.map(p => p.photos),
+      gimbalPerPass: perPass.map(p => p.gimbal),
+      photos: photos.length,
+      points: photos.length,
+      lines: perPass.length,
+      detours: 0,
+      unresolved: 0,
+      outside: outside,
+      clipped: false,
+      tilted: false
+    }
+  };
 }
