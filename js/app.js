@@ -1329,6 +1329,92 @@ $('imp-ok').addEventListener('click', () => {
   map.fitBounds(L.latLngBounds(mission.points.map(p => [p.lat, p.lng])), { padding: [40, 40], maxZoom: 18 });
 });
 
+/* ---------- Высоты снимков для 3Dsurvey (photos.js) ---------- */
+const photoLayer = L.layerGroup().addTo(map);   // где на самом деле сделаны снимки
+let photoSet = null;                             // { photos, skipped }
+
+$('btn-photos').addEventListener('click', () => $('file-photos').click());
+$('file-photos').addEventListener('change', async (ev) => {
+  const files = Array.from(ev.target.files || []);
+  ev.target.value = '';
+  if (!files.length) return;
+  $('photos-info').textContent = 'Читаю снимки…';
+  photoSet = await readDjiPhotos(files, (k, n) => { $('photos-info').textContent = `Читаю снимки: ${k} из ${n}`; });
+  $('photos-info').textContent = '';
+  if (mission.terrain.homeElev !== null && $('ph-homeElev').value === '') $('ph-homeElev').value = mission.terrain.homeElev;
+  drawPhotoLayer();
+  renderPhotosResult();
+});
+
+$('ph-homeElev').addEventListener('input', renderPhotosResult);
+
+// Высота взлёта из модели рельефа в точке H (раздел «Учёт рельефа»)
+$('btn-ph-model').addEventListener('click', async () => {
+  if (!mission.terrain.home) { alert('Сначала укажите точку взлёта H в разделе «Учёт рельефа».'); return; }
+  try {
+    const h = await terrainElevation(mission.terrain.home[0], mission.terrain.home[1], mission.terrain.source);
+    if (h === null || !isFinite(h)) throw new Error('нет данных рельефа в точке H');
+    $('ph-homeElev').value = h.toFixed(2);
+    renderPhotosResult();
+  } catch (e) {
+    alert('Не удалось получить высоту: ' + e.message);
+  }
+});
+
+function photoHomeElev() {
+  const v = parseNum($('ph-homeElev').value);
+  return isFinite(v) ? v : null;
+}
+
+// Точки снимков на карте (оранжевые)
+function drawPhotoLayer() {
+  photoLayer.clearLayers();
+  if (!photoSet || !photoSet.photos.length) return;
+  photoSet.photos.forEach(p => L.circleMarker([p.lat, p.lng],
+    { radius: 4, color: '#fff', weight: 1, fillColor: '#ff9500', fillOpacity: 1 })
+    .bindTooltip(p.name.replace(/\.jpe?g$/i, '') + ` · ${p.rel.toFixed(1)} м`).addTo(photoLayer));
+  map.fitBounds(L.latLngBounds(photoSet.photos.map(p => [p.lat, p.lng])), { padding: [40, 40], maxZoom: 19 });
+}
+
+function renderPhotosResult() {
+  const box = $('photos-result');
+  const ph = photoSet ? photoSet.photos : [];
+  const home = photoHomeElev();
+  $('btn-photos-csv').disabled = !ph.length || home === null;
+  if (!photoSet) { box.innerHTML = ''; return; }
+  let html = '';
+  if (photoSet.skipped.length) {
+    html += `<div class="warning">Без данных DJI (пропущены): ${photoSet.skipped.length} — ` +
+      `${photoSet.skipped.slice(0, 5).join(', ')}${photoSet.skipped.length > 5 ? '…' : ''}</div>`;
+  }
+  if (!ph.length) { box.innerHTML = html; return; }
+  const rels = ph.map(p => p.rel);
+  html += `<p class="hint">Снимков: <b>${ph.length}</b> (оранжевые точки на карте) ·
+    над взлётом от ${Math.min(...rels).toFixed(1)} до ${Math.max(...rels).toFixed(1)} м</p>`;
+  if (home === null) {
+    html += '<p class="hint">Введите высоту точки взлёта (NHN), чтобы посчитать высоты снимков.</p>';
+  } else {
+    // Насколько ошибся дрон: сравнение записанной высоты с правильной
+    const diffs = ph.filter(p => isFinite(p.abs)).map(p => p.abs - (home + p.rel));
+    const avg = diffs.length ? diffs.reduce((a, b) => a + b, 0) / diffs.length : NaN;
+    html += `<p class="hint">Высота снимков: ${(home + Math.min(...rels)).toFixed(2)} … ${(home + Math.max(...rels)).toFixed(2)} м NHN`;
+    if (isFinite(avg)) {
+      html += `<br>Дрон записал высоту ${avg < 0 ? 'ниже' : 'выше'} на <b>${Math.abs(avg).toFixed(1)} м</b> (в среднем)`;
+    }
+    html += '</p>';
+  }
+  box.innerHTML = html;
+}
+
+$('btn-photos-csv').addEventListener('click', () => {
+  const home = photoHomeElev();
+  if (!photoSet || !photoSet.photos.length || home === null) return;
+  const crs = isUtm(mission.crs) ? mission.crs : 'EPSG:25832';
+  const blob = new Blob([photosToCsv(photoSet.photos, crs, home)], { type: 'text/csv;charset=utf-8' });
+  const first = photoSet.photos[0].name.replace(/\.jpe?g$/i, '');
+  downloadBlob(blob, 'Kamerapositionen_' + safeFileName(first) + '.csv');
+});
+
 /* ---------- Окна (инструкция, импорт) ---------- */
 $('btn-help').addEventListener('click', () => { $('help').hidden = false; });
 document.querySelectorAll('.modal').forEach(modal => modal.addEventListener('click', (ev) => {
