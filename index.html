@@ -71,6 +71,7 @@
               </select>
             </label>
             <label class="field">Зависание, с <input id="def-hoverTime" type="number" step="1" inputmode="numeric"></label>
+            <label class="field">Камера: снимок не чаще, чем раз в … с <input id="def-photoInterval" type="number" step="0.5" inputmode="decimal"></label>
             <label class="field">Траектория
               <select id="def-pathMode">
                 <option value="straight">прямые линии, остановка в точках</option>
@@ -93,6 +94,9 @@
             </label>
           </div>
           <p class="hint">Высота — относительно точки взлёта. Наклон камеры: −90° = вниз, 0° = вперёд.</p>
+          <p class="hint">Для каждого фото дрон зависает: останавливается, снимает и ждёт, пока камера освободится.
+            Mini 5 Pro в режиме 50 МП снимает примерно раз в 5 с (так было на полёте «Park»).
+            Если камера стоит на 12 МП, можно поставить меньше — после проверки на коротком тесте.</p>
         </details>
       </section>
 
@@ -124,13 +128,17 @@
           </div>
           <p class="hint" id="pattern-hint"></p>
           <div class="grid">
-            <label class="field">Высота полёта, м <input id="sv-height" type="number" step="1" inputmode="decimal"></label>
-            <label class="field">или GSD, см/пикс <input id="sv-gsd" type="number" step="0.01" inputmode="decimal"></label>
-            <label class="field">Продольное перекрытие, % <input id="sv-overlapFront" type="number" step="5" inputmode="numeric"></label>
-            <label class="field">Поперечное перекрытие, % <input id="sv-overlapSide" type="number" step="5" inputmode="numeric"></label>
-            <label class="field">Направление галсов, ° <input id="sv-angle" type="number" step="1" inputmode="numeric"></label>
-            <label class="field">&nbsp;<button id="btn-auto-angle" class="btn small">по длинной стороне</button></label>
-            <label class="field">Запас за границей, м <input id="sv-margin" type="number" step="1" inputmode="decimal"></label>
+            <label class="field grid-only">Высота полёта, м <input id="sv-height" type="number" step="1" inputmode="decimal"></label>
+            <label class="field grid-only">или GSD, см/пикс <input id="sv-gsd" type="number" step="0.01" inputmode="decimal"></label>
+            <label class="field grid-only">Продольное перекрытие, % <input id="sv-overlapFront" type="number" step="5" inputmode="numeric"></label>
+            <label class="field grid-only">Поперечное перекрытие, % <input id="sv-overlapSide" type="number" step="5" inputmode="numeric"></label>
+            <label class="field grid-only">Направление галсов, ° <input id="sv-angle" type="number" step="1" inputmode="numeric"></label>
+            <label class="field grid-only">&nbsp;<button id="btn-auto-angle" class="btn small">по длинной стороне</button></label>
+            <label class="field grid-only">Запас за границей, м <input id="sv-margin" type="number" step="1" inputmode="decimal"></label>
+            <label class="field orbit-only">Высота объекта (конёк), м <input id="sv-objHeight" type="number" step="1" inputmode="decimal"></label>
+            <label class="field orbit-only">Радиус круга, м (0 = авто) <input id="sv-orbitRadius" type="number" step="1" inputmode="decimal"></label>
+            <label class="field orbit-only">Кругов (каждый на 10 м выше) <input id="sv-orbitRings" type="number" step="1" inputmode="numeric"></label>
+            <label class="field orbit-only">Снимков на круг <input id="sv-orbitPhotos" type="number" step="4" inputmode="numeric"></label>
             <label class="field">Скорость, м/с <input id="sv-speed" type="number" step="0.5" inputmode="decimal"></label>
           </div>
           <div id="survey-result"></div>
