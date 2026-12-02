@@ -179,6 +179,31 @@
         </details>
       </section>
 
+      <!-- Высоты снимков для 3Dsurvey -->
+      <section>
+        <details id="photos-box">
+          <summary><h2>Высоты снимков для 3Dsurvey</h2></summary>
+          <p class="hint">Дрон без RTK пишет в снимки неверную абсолютную высоту (на «Park» — больше чем на 100 м ниже).
+            Здесь высота каждого снимка пересчитывается: высота точки взлёта (NHN) + высота над взлётом из снимка (она точная).
+            Снимки не изменяются и никуда не отправляются — всё считается в браузере.</p>
+          <div class="row">
+            <button id="btn-photos" class="btn">Выбрать снимки (JPG)…</button>
+            <span id="photos-info" class="hint"></span>
+          </div>
+          <input id="file-photos" type="file" accept=".jpg,.jpeg,image/jpeg" multiple hidden>
+          <div class="grid">
+            <label class="field">Высота точки взлёта (NHN), м <input id="ph-homeElev" type="number" step="0.01" inputmode="decimal" placeholder="например 459.20"></label>
+            <label class="field">&nbsp;<button id="btn-ph-model" class="btn small">из модели рельефа в точке H</button></label>
+          </div>
+          <div id="photos-result"></div>
+          <button id="btn-photos-csv" class="btn primary wide" disabled>Скачать CSV для 3Dsurvey</button>
+          <p class="hint">Лучше всего — измерить точку взлёта GNSS-приёмником: модель рельефа даёт высоту примерно ±1–2 м.
+            В 3Dsurvey: импорт позиций снимков из CSV, в окне импорта назначить столбцы:
+            Bild — имя снимка, Rechtswert / Hochwert — X / Y (ETRS89 / UTM 32N), Hoehe_NHN — высота.
+            Точность позиций снимков без RTK: по горизонтали ≈ 3 м, по высоте ≈ 2 м. Точная привязка — по Passpunkte.</p>
+        </details>
+      </section>
+
       <!-- Список точек -->
       <section>
         <div class="row between">
@@ -293,6 +318,7 @@
   <script src="js/flurstuecke.js"></script>
   <script src="js/terrain.js"></script>
   <script src="js/kmz.js"></script>
+  <script src="js/photos.js"></script>
   <script src="js/app.js"></script>
 </body>
 </html>
