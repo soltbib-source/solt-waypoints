@@ -51,7 +51,7 @@ function newMission(name) {
     // Значения по умолчанию для всех точек
     defaults: {
       height: 50,
-      speed: 5,
+      speed: 2.5,  // м/с — спокойный полёт, без резких разгонов
       gimbal: -90,
       headingMode: 'auto', // 'auto' = по направлению маршрута, 'fixed' = заданный угол
       heading: 0,

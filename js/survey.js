@@ -54,13 +54,13 @@ const patternHasTilt = (pattern) => (SURVEY_PASSES[pattern] || []).some(p => p.t
 // 60 м — GSD около 1 см/пикс, безопасно ниже 120 м;
 // наклон 65° от горизонта — обычный выбор для 3D (диапазон 60–70°).
 const SURVEY_PRESETS = {
-  single:  { height: 60, overlapFront: 80, overlapSide: 70, tilt: -65, speed: 5, splitPasses: true },
-  cross:   { height: 60, overlapFront: 80, overlapSide: 70, tilt: -65, speed: 5, splitPasses: true },
-  oblique: { height: 60, overlapFront: 80, overlapSide: 75, tilt: -65, speed: 5, splitPasses: true },
-  nadir_oblique: { height: 60, overlapFront: 80, overlapSide: 75, tilt: -65, speed: 5, splitPasses: true },
-  full3d:  { height: 60, overlapFront: 80, overlapSide: 75, tilt: -65, speed: 5, splitPasses: true },
+  single:  { height: 60, overlapFront: 80, overlapSide: 70, tilt: -65, speed: 2.5, splitPasses: true },
+  cross:   { height: 60, overlapFront: 80, overlapSide: 70, tilt: -65, speed: 2.5, splitPasses: true },
+  oblique: { height: 60, overlapFront: 80, overlapSide: 75, tilt: -65, speed: 2.5, splitPasses: true },
+  nadir_oblique: { height: 60, overlapFront: 80, overlapSide: 75, tilt: -65, speed: 2.5, splitPasses: true },
+  full3d:  { height: 60, overlapFront: 80, overlapSide: 75, tilt: -65, speed: 2.5, splitPasses: true },
   // Облёт: 2 круга, 24 снимка на круг (через 15°), радиус — автоматически, медленнее
-  orbit:   { orbitRings: 2, orbitPhotos: 24, orbitRadius: 0, speed: 3, splitPasses: false }
+  orbit:   { orbitRings: 2, orbitPhotos: 24, orbitRadius: 0, speed: 2.5, splitPasses: false }
 };
 
 // Параметры съёмки по умолчанию
@@ -73,7 +73,7 @@ function newSurvey() {
     overlapSide: 70,    // % поперечное перекрытие
     angle: 0,           // направление галсов, ° от севера
     margin: 0,          // м, вылет галсов за границу участка
-    speed: 5,           // м/с
+    speed: 2.5,          // м/с
     tilt: -65,          // наклон камеры для 3D, ° (−90 = вниз)
     splitPasses: true,  // каждый проход — отдельной миссией
     strictBounds: true, // летать только над своими Flurstücke (и где есть согласие)
