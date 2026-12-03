@@ -104,10 +104,11 @@ function turnXml(m, e) {
 /*
   Действия в точке (по очереди):
     поворот камеры — только если наклон изменился (или первая точка);
-    зависание pre  — дрон останавливается (DJI Fly на Mini сам не ждёт камеру!);
-    фото;
-    зависание post — снимок делается на месте, а камера успевает освободиться
-                     до следующей точки (см. photoPlan в mission.js).
+    зависание pre  — только если нужно: начало миссии, смена наклона камеры,
+                     режим «с остановкой» или действие «зависание»;
+    фото           — в режиме «на ходу» снимок делается без остановки;
+    зависание post — только в режиме «с остановкой» или если снимки слишком близко
+                     (см. photoPlan в mission.js).
   plan — { gimbal, pre, post } для этой точки. counter — сквозная нумерация действий.
   Возвращает '' если действий нет.
 */
@@ -195,7 +196,7 @@ function waylinesXml(m) {
         </Point>
         <wpml:index>${i}</wpml:index>
         <wpml:executeHeight>${num(e.height, 1)}</wpml:executeHeight>
-        <wpml:waypointSpeed>${num(e.speed, 1)}</wpml:waypointSpeed>${headingXml(pts, i)}${turnXml(m, e)}
+        <wpml:waypointSpeed>${num(plan[i].speed, 1)}</wpml:waypointSpeed>${headingXml(pts, i)}${turnXml(m, e)}
         <wpml:useStraightLine>${m.pathMode === 'smooth' ? 0 : 1}</wpml:useStraightLine>${actionGroupXml(e, i, plan[i], counter)}
       </Placemark>`).join('');
 

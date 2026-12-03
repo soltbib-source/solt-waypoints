@@ -151,6 +151,9 @@ function renderStats() {
     warn.push(`Высота до ${s.maxHeight} м — выше ${EU_MAX_HEIGHT} м (предел категории Open).`);
   }
   if (s.count > 0 && s.count < 2) warn.push('Для миссии нужно минимум 2 точки.');
+  if (s.slowed) {
+    warn.push(`Местами скорость снижена до ${s.slowed.toFixed(1)} м/с — снимки стоят близко, камера иначе не успеет (раз в ${mission.photoInterval} с).`);
+  }
   if (s.time > 20 * 60) warn.push('Миссия дольше 20 минут — может не хватить одного аккумулятора.');
   $('warnings').innerHTML = warn.map(w => `<div class="warning">${w}</div>`).join('');
   if (s.count > 0) {
@@ -325,6 +328,7 @@ function renderDefaults() {
   $('def-finishAction').value = mission.finishAction;
   $('def-rcLostAction').value = mission.rcLostAction;
   $('def-photoInterval').value = mission.photoInterval;
+  $('def-photoMode').value = mission.photoMode;
 }
 
 DEF_NUM.forEach(k => $('def-' + k).addEventListener('change', (ev) => {
@@ -340,6 +344,7 @@ DEF_SEL.forEach(k => $('def-' + k).addEventListener('change', (ev) => {
 $('def-pathMode').addEventListener('change', (ev) => { mission.pathMode = ev.target.value; changed(); });
 $('def-finishAction').addEventListener('change', (ev) => { mission.finishAction = ev.target.value; changed(); });
 $('def-rcLostAction').addEventListener('change', (ev) => { mission.rcLostAction = ev.target.value; changed(); });
+$('def-photoMode').addEventListener('change', (ev) => { mission.photoMode = ev.target.value; changed(); });
 $('def-photoInterval').addEventListener('change', (ev) => {
   const v = parseFloat(ev.target.value.replace(',', '.'));
   if (isFinite(v)) mission.photoInterval = clamp(v, LIMITS.photoInterval);
@@ -539,6 +544,7 @@ function renderSurveyResult() {
   // Время и длину считаем так же, как для обычной миссии
   const tmp = newMission();
   tmp.photoInterval = mission.photoInterval;
+  tmp.photoMode = mission.photoMode;
   tmp.points = gridToPoints(g, mission.survey);
   const st = routeStats(tmp);
   const i = g.info;

@@ -17,14 +17,19 @@ const EU_MAX_HEIGHT = 120;      // м, категория Open
 const STOP_TIME_PER_POINT = 2;  // сек на торможение/разгон в каждой точке (оценка)
 
 /*
-  Остановка для снимка. DJI Fly на Mini не ждёт камеру: дрон пролетает точку,
-  а снимок делается, когда камера освободится (проверено на полёте «Park», 02.12.2026:
-  в режиме 50 МП камера снимала только раз в 5 с, снимки отставали на десятки метров).
-  Поэтому в каждой точке с фото: зависание (дрон останавливается) → фото → зависание.
+  Два режима съёмки (m.photoMode):
+  'move' — фото на ходу, без остановки (по умолчанию).
+     Проверено на полётах «Park» (02.12.2026, 1/800 с, до 5 м/с) и «Park2» (03.12.2026):
+     смаза нет, снимки одинаково резкие. Но DJI Fly не ждёт камеру, а камера 50 МП
+     снимает не чаще раза в m.photoInterval с. Поэтому скорость между снимками
+     ограничивается: скорость ≤ расстояние до следующего снимка / интервал.
+  'stop' — зависание → фото → зависание в каждой точке (медленно, но точно на месте).
 */
 const PHOTO_SETTLE = 1;      // сек зависания перед снимком — дрон останавливается и успокаивается
 const GIMBAL_SETTLE = 2;     // сек перед снимком, если камера меняет наклон
 const PHOTO_HOLD_MIN = 1;    // сек зависания после снимка (минимум)
+const FIRST_SETTLE = 3;      // сек перед первым снимком миссии — камера успевает опуститься
+const TURN_STOP_ANGLE = 30;  // °, при таком повороте маршрута дрон всё равно тормозит
 const PHOTO_INTERVAL = 5;    // сек между снимками по умолчанию: 50 МП у Mini 5 Pro (по снимкам «Park»)
 
 // Названия действий для интерфейса
@@ -59,6 +64,7 @@ function newMission(name) {
       hoverTime: 3
     },
     photoInterval: PHOTO_INTERVAL, // сек — камера не снимает чаще (50 МП ≈ 5 с)
+    photoMode: 'move',       // 'move' = фото на ходу, 'stop' = с остановкой в каждой точке
     crs: 'EPSG:25832',       // система координат для ввода/вывода (UTM 32N)
     pathMode: 'straight',    // 'straight' = прямые отрезки с остановкой в точках, 'smooth' = плавная кривая
     finishAction: 'goHome',  // что делать после последней точки
@@ -119,43 +125,90 @@ function distance2D(a, b) {
 const hasPhoto = (e) => e.action === 'photo' || e.action === 'hover_photo';
 const hasHover = (e) => e.action === 'hover' || e.action === 'hover_photo';
 
-// Время перелёта от точки i к точке i+1, сек (с торможением и разгоном)
-function legTime(pts, i) {
+// 3D-расстояние между соседними точками, м
+function legDist(pts, i) {
   const e = pts[i], n = pts[i + 1];
-  return Math.hypot(distance2D(e, n), n.height - e.height) / e.speed + STOP_TIME_PER_POINT;
+  return Math.hypot(distance2D(e, n), n.height - e.height);
+}
+
+// Время перелёта от точки i к точке i+1, сек.
+// plan (если есть) даёт скорость участка и признак остановки в конце участка.
+function legTime(pts, i, plan) {
+  const speed = plan ? plan[i].speed : pts[i].speed;
+  const stop = plan ? plan[i + 1].stop : true;
+  return legDist(pts, i) / speed + (stop ? STOP_TIME_PER_POINT : 0);
+}
+
+// Угол поворота маршрута в точке i, ° (0 = прямо)
+function turnAngle(pts, i) {
+  if (i <= 0 || i >= pts.length - 1) return 0;
+  const az = (a, b) => Math.atan2((b.lng - a.lng) * Math.cos(a.lat * Math.PI / 180), b.lat - a.lat);
+  let d = Math.abs(az(pts[i], pts[i + 1]) - az(pts[i - 1], pts[i])) * 180 / Math.PI;
+  return d > 180 ? 360 - d : d;
 }
 
 /*
-  План остановок в каждой точке: { gimbal, pre, post }
+  План для каждой точки: { gimbal, pre, post, speed, stop }
   gimbal — нужно ли повернуть камеру (наклон изменился или это первая точка);
   pre    — зависание до снимка (или просто зависание), сек;
-  post   — зависание после снимка, сек: столько, чтобы до следующего снимка
-           прошло не меньше m.photoInterval (камера успела освободиться).
+  post   — зависание после снимка, сек;
+  speed  — скорость участка от этой точки до следующей, м/с;
+  stop   — дрон тормозит в этой точке (для оценки времени).
 */
 function photoPlan(m, pts) {
   const interval = m.photoInterval || PHOTO_INTERVAL;
-  let prevGimbal = null;
-  const plan = pts.map(e => {
+  const move = m.photoMode !== 'stop';
+  let prevGimbal = null, firstPhoto = true;
+  const plan = pts.map((e, i) => {
     const gimbal = prevGimbal === null || Math.abs(e.gimbal - prevGimbal) > 0.5;
     prevGimbal = e.gimbal;
     let pre = 0;
-    if (hasPhoto(e)) pre = gimbal ? GIMBAL_SETTLE : PHOTO_SETTLE;
+    if (hasPhoto(e)) {
+      if (firstPhoto) pre = FIRST_SETTLE;            // начало миссии: камера ещё поднята
+      else if (gimbal) pre = GIMBAL_SETTLE;          // камера меняет наклон
+      else if (!move) pre = PHOTO_SETTLE;
+      firstPhoto = false;
+    }
     if (hasHover(e)) pre = Math.max(pre, e.hoverTime);
-    return { gimbal: gimbal, pre: pre, post: 0 };
+    return { gimbal: gimbal, pre: pre, post: 0, speed: e.speed, stop: true };
   });
+
   pts.forEach((e, i) => {
     if (!hasPhoto(e)) return;
-    // Время до следующего снимка без нашей паузы после фото
-    let t = 0, j = i;
-    while (j + 1 < pts.length) {
-      t += legTime(pts, j);
-      j++;
+    // Следующая точка со снимком
+    let j = i + 1;
+    while (j < pts.length && !hasPhoto(pts[j])) j++;
+    if (j >= pts.length) { if (!move) plan[i].post = PHOTO_HOLD_MIN; return; }
+
+    if (move) {
+      // Скорость: до следующего снимка лететь не быстрее, чем камера успевает
+      let path = 0;
+      for (let k = i; k < j; k++) path += legDist(pts, k);
+      const cap = path / interval;
+      if (cap >= LIMITS.speed.min) {
+        for (let k = i; k < j; k++) plan[k].speed = Math.min(plan[k].speed, Math.floor(cap * 10 + 1e-6) / 10);
+      } else {
+        // Снимки слишком близко даже для 1 м/с — подождать после снимка
+        for (let k = i; k < j; k++) plan[k].speed = LIMITS.speed.min;
+        plan[i].post = Math.ceil((interval - path / LIMITS.speed.min) * 2) / 2;
+      }
+    } else {
+      // С остановкой: после снимка ждать, чтобы камера успела освободиться
+      let t = 0;
+      for (let k = i; k < j; k++) t += legTime(pts, k) + (k + 1 < j ? plan[k + 1].pre : 0);
       t += plan[j].pre;
-      if (hasPhoto(pts[j])) break;
+      plan[i].post = Math.max(PHOTO_HOLD_MIN, Math.ceil((interval - t) * 2) / 2);
     }
-    const next = j > i && hasPhoto(pts[j]);
-    plan[i].post = next ? Math.max(PHOTO_HOLD_MIN, Math.ceil((interval - t) * 2) / 2) : PHOTO_HOLD_MIN;
   });
+
+  // Где дрон тормозит: зависания, резкие повороты, начало и конец
+  if (move) {
+    plan.forEach((p, i) => {
+      p.stop = i === 0 || i === pts.length - 1 || p.pre + p.post > 0 ||
+               turnAngle(pts, i) > TURN_STOP_ANGLE ||
+               (i > 0 && Math.abs(plan[i - 1].speed - p.speed) > 0.5);
+    });
+  }
   return plan;
 }
 
@@ -163,7 +216,7 @@ function photoPlan(m, pts) {
 function routeStats(m) {
   const pts = m.points.map(p => effectivePoint(m, p));
   const plan = photoPlan(m, pts);
-  let dist = 0, time = 0, maxHeight = 0, photos = 0;
+  let dist = 0, time = 0, maxHeight = 0, photos = 0, minSpeed = Infinity;
 
   for (let i = 0; i < pts.length; i++) {
     const e = pts[i];
@@ -172,14 +225,15 @@ function routeStats(m) {
     if (hasPhoto(e)) photos++;
 
     if (i < pts.length - 1) {
-      const n = pts[i + 1];
       // 3D-расстояние: по горизонтали и по высоте
-      dist += Math.hypot(distance2D(e, n), n.height - e.height);
+      dist += legDist(pts, i);
       // Скорость участка = скорость начальной точки (так в DJI WPML)
-      time += legTime(pts, i);
+      time += legTime(pts, i, plan);
+      if (plan[i].speed < e.speed - 0.05) minSpeed = Math.min(minSpeed, plan[i].speed);
     }
   }
-  return { count: pts.length, distance: dist, time: time, maxHeight: maxHeight, photos: photos };
+  return { count: pts.length, distance: dist, time: time, maxHeight: maxHeight, photos: photos,
+           slowed: isFinite(minSpeed) ? minSpeed : 0 };  // slowed — до какой скорости пришлось снизить
 }
 
 // Ограничить число диапазоном
@@ -196,6 +250,7 @@ function normalizeMission(raw) {
   if (raw.updated) m.updated = raw.updated;
   Object.assign(m.defaults, raw.defaults || {});
   if (isFinite(raw.photoInterval)) m.photoInterval = clamp(+raw.photoInterval, LIMITS.photoInterval);
+  if (raw.photoMode === 'stop' || raw.photoMode === 'move') m.photoMode = raw.photoMode;
   if (raw.crs) m.crs = raw.crs;
   if (raw.pathMode) m.pathMode = raw.pathMode;
   if (raw.finishAction) m.finishAction = raw.finishAction;
